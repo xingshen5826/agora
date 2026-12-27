@@ -1,0 +1,4 @@
+# Agora Engine v1.4 依赖清单（纯引擎 Mock 模式仅需 Python 3.11+ 标准库）
+# 接入大模型 API（DeepSeek / 通义千问 / Kimi / GLM 等）需要以下两个轻量包：
+openai>=1.30.0
+python-dotenv>=1.0.0

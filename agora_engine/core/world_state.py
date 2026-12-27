@@ -1,0 +1,258 @@
+"""单一真相源（Single Source of Truth: WorldState）。
+
+已纳入全体城邦通用参数（封板版，供五类城邦并行开发共用）：
+- 资金与债权债务（abcFinance） + 锁定/托管现金 + 海外存款表
+- 实物存货 + 锁定/抵押存货
+- 土地与五类用地竞争 + 设施完好度与折旧率（宏观经济 δK）
+- 人口、人才（仅自然新增比例产出）与租借外派登记（无留学/培养）
+- 凯恩斯四部门宏观流水统计（税率 t、边际消费倾向 MPC、投资 I、政府支出 G、进出口 X/M）
+- 主权状态（独立/依附/流亡/出局）、纯数值地图、四维双边关系与可见性标签
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from ..adapters.accounting import MultiPolisAccounting
+from ..clock import WorldClock
+from ..models.production import PopulationState, TalentSlotManager
+from .schema import (
+    AssetId,
+    AssetRegistry,
+    ContractId,
+    Gold,
+    PolisId,
+    SovereigntyStatus,
+    Visibility,
+    default_asset_registry,
+    to_gold,
+)
+from .world_map import NumericMap
+
+
+@dataclass
+class LandAllocation:
+    total_land: float = 100.0
+    farmland: float = 40.0
+    housing_land: float = 20.0
+    commercial_land: float = 15.0
+    research_land: float = 10.0
+    military_land: float = 10.0
+    soil_fertility: float = 1.0
+    housing_density_per_land: float = 50.0
+
+    @property
+    def used_land(self) -> float:
+        return self.farmland + self.housing_land + self.commercial_land + self.research_land + self.military_land
+
+    @property
+    def idle_land(self) -> float:
+        return max(0.0, self.total_land - self.used_land)
+
+    def validate(self) -> None:
+        if self.used_land > self.total_land + 1e-6:
+            raise ValueError(f"已分配土地 {self.used_land} 超过总土地 {self.total_land}")
+
+
+@dataclass
+class DomainParams:
+    """城邦基础参数与待校准的经验率（后续通过模拟验证调优）。"""
+
+    # 宏观经济与资本折旧（凯恩斯四部门基础参数）
+    tax_rate: float = 0.15                  # 国内基础税率 t（0~1）
+    mpc: float = 0.70                       # 边际消费倾向 MPC（0~1）
+    capital_stock: float = 1000.0           # 生产/基础设施资本存量 K
+    depreciation_rate: float = 0.02         # 每周资本折旧率 δ（即维护费率，待模拟校准）
+    facility_integrity: float = 1.0         # 设施完好度（0~1，战损会压低产出，重建投资可修复）
+
+    # 农业、消费与仓储损耗（预设待校准）
+    farm_tfp: float = 1.0
+    grain_consumption_per_100_pop: float = 1.0
+    warehouse_capacity: float = 1000.0
+    spoilage_rate: float = 0.02             # 易腐品周损耗率（预设待校准）
+    excess_spoilage_rate: float = 0.10      # 超仓储上限部分的额外损耗率（预设待校准）
+    max_agri_tier: int = 4                  # 作物单产与农储技术等级上限
+
+    # 人才与科技（人才仅按自然新增人口比例产出，可买卖/租借，无留学培养）
+    base_talent_birth_rate: float = 0.02
+    research_efficiency: float = 1.0
+    max_tech_tier: int = 4                  # 科技树深度上限
+    owned_techs: set[str] = field(default_factory=set)
+
+    # 贸易与金融基础参数
+    market_info_level: float = 0.5
+    broker_fee_min: float = 0.01
+    broker_fee_max: float = 0.05
+    min_reserve_ratio: float = 0.20
+    underwriting_limit: float = 2000.0
+    prior_defaults: int = 0
+    can_operate_global_exchange: bool = False     # 仅贸易城邦可开设全图集中交易所
+    can_provide_financial_services: bool = False  # 仅金融城邦可提供商业金融服务
+
+    # 军事基础参数
+    troops: int = 0
+    troops_in_training: int = 0
+    committed_troops: int = 0
+    combat_power_per_troop: float = 1.0
+    military_training_efficiency: float = 1.0
+    arms_cost_multiplier: float = 1.0       # 武器/募兵制造成本系数（越低越便宜）
+    troop_attrition_multiplier: float = 1.0 # 战损/减员系数（越低伤亡越少）
+    max_military_tier: int = 5              # 兵种与武器等级上限（1..10）
+    upkeep_per_troop_week: float = 0.1
+
+
+@dataclass
+class FactualHistoryCounters:
+    """客观历史事实计数器（专门用来推导稳定度、厌战度、迁移吸引力与四部门宏观核算）。"""
+
+    cumulative_war_weeks: float = 0.0       # 近期/累计交战周数
+    recent_war_casualties: int = 0          # 近期战争伤亡人数
+    recent_grain_shortage_ratio: float = 0.0  # 最近一期缺粮比例（0~1）
+    # 最近一周四部门流量记录（Y = C + I + G + X - M）
+    last_week_investment: float = 0.0       # I：资本/设施维护与新建投资
+    last_week_gov_spending: float = 0.0     # G：政府行政与军费支出
+    last_week_exports: float = 0.0          # X：对外出口额
+    last_week_imports: float = 0.0          # M：对外进口额
+
+
+@dataclass
+class BilateralRelation:
+    from_polis: PolisId
+    to_polis: PolisId
+    military_trust: float = 0.5
+    trade_fulfillment: float = 0.5
+    financial_credit: float = 0.5
+    tech_secrecy: float = 0.5
+    tariff_rate: float = 0.0
+    transit_permitted: bool = True
+
+
+@dataclass
+class PolisProfile:
+    polis_id: PolisId
+    display_name: str
+    role: str = "generic"
+    sovereignty: SovereigntyStatus = SovereigntyStatus.INDEPENDENT
+    host_polis_id: PolisId | None = None    # 流亡寄居国或宗主国
+    land: LandAllocation = field(default_factory=LandAllocation)
+    params: DomainParams = field(default_factory=DomainParams)
+    population: PopulationState = field(default_factory=lambda: PopulationState(population=1000, talent=20))
+    talent_slots: TalentSlotManager = field(default_factory=TalentSlotManager)
+    facts: FactualHistoryCounters = field(default_factory=FactualHistoryCounters)
+    # 资产/现金锁定与海外存款（防止重复承诺 & 支持失地流亡）
+    locked_cash: Gold = Gold(0)
+    overseas_deposits: dict[PolisId, Gold] = field(default_factory=dict)
+    locked_assets: dict[AssetId, float] = field(default_factory=dict)
+
+
+class WorldState:
+    def __init__(
+        self,
+        speed: float = 1.0,
+        assets: AssetRegistry | None = None,
+    ) -> None:
+        self.clock = WorldClock(speed=speed)
+        self.assets = assets or default_asset_registry()
+        self.accounting = MultiPolisAccounting()
+        self.world_map = NumericMap()
+        self.profiles: dict[PolisId, PolisProfile] = {}
+        self.relations: dict[tuple[PolisId, PolisId], BilateralRelation] = {}
+
+        self._inventory: dict[tuple[PolisId, AssetId], float] = {}
+        self._initial_asset_totals: dict[AssetId, float] = {}
+        self._system_asset_deltas: dict[AssetId, float] = {}
+
+        # 合同登记表及可见性标签
+        self.contracts: dict[ContractId, dict[str, Any]] = {}
+        self.contract_visibility: dict[ContractId, Visibility] = {}
+
+    def register_polis(
+        self,
+        polis_id: str,
+        display_name: str,
+        role: str = "generic",
+        initial_cash: int | float = 0,
+        initial_assets: dict[str, int | float] | None = None,
+        population: int = 1000,
+        talent: int = 20,
+        land: LandAllocation | None = None,
+        params: DomainParams | None = None,
+    ) -> PolisProfile:
+        pid = PolisId(polis_id)
+        if pid in self.profiles:
+            raise ValueError(f"城邦 {pid} 已注册")
+        land_obj = land or LandAllocation()
+        land_obj.validate()
+
+        gold = to_gold(initial_cash)
+        self.accounting.register_polis(str(pid), display_name, initial_cash=float(gold))
+
+        pop_state = PopulationState(population=population, talent=talent)
+        profile = PolisProfile(
+            polis_id=pid,
+            display_name=display_name,
+            role=role,
+            land=land_obj,
+            params=params or DomainParams(),
+            population=pop_state,
+        )
+        self.profiles[pid] = profile
+
+        if initial_assets:
+            for raw_aid, raw_qty in initial_assets.items():
+                aid = AssetId(raw_aid)
+                qty = self.assets.normalize_qty(aid, raw_qty)
+                self._inventory[(pid, aid)] = float(qty)
+                self._initial_asset_totals[aid] = self._initial_asset_totals.get(aid, 0.0) + float(qty)
+        return profile
+
+    def get_relation(self, from_polis: str | PolisId, to_polis: str | PolisId) -> BilateralRelation:
+        key = (PolisId(str(from_polis)), PolisId(str(to_polis)))
+        if key not in self.relations:
+            self.relations[key] = BilateralRelation(from_polis=key[0], to_polis=key[1])
+        return self.relations[key]
+
+    def cash_of(self, polis_id: PolisId | str) -> Gold:
+        return to_gold(self.accounting.books[str(polis_id)].cash())
+
+    def available_cash_of(self, polis_id: PolisId | str) -> Gold:
+        pid = PolisId(str(polis_id))
+        return to_gold(max(0, int(self.cash_of(pid)) - int(self.profiles[pid].locked_cash)))
+
+    def asset_of(self, polis_id: PolisId | str, asset_id: AssetId | str) -> float:
+        aid = AssetId(str(asset_id))
+        self.assets.get(aid)
+        return self._inventory.get((PolisId(str(polis_id)), aid), 0.0)
+
+    def available_asset_of(self, polis_id: PolisId | str, asset_id: AssetId | str) -> float:
+        pid = PolisId(str(polis_id))
+        aid = AssetId(str(asset_id))
+        total = self.asset_of(pid, aid)
+        locked = self.profiles[pid].locked_assets.get(aid, 0.0)
+        return max(0.0, total - locked)
+
+    def _set_asset(self, polis_id: PolisId, asset_id: AssetId, new_qty: float) -> None:
+        self._inventory[(polis_id, asset_id)] = float(self.assets.normalize_qty(asset_id, new_qty))
+
+    def _add_system_asset_delta(self, asset_id: AssetId, delta: float) -> None:
+        self._system_asset_deltas[asset_id] = self._system_asset_deltas.get(asset_id, 0.0) + float(delta)
+
+    def verify_all_conservation(self) -> tuple[bool, str]:
+        acc_ok, acc_msg = self.accounting.verify_world_balance()
+        if not acc_ok:
+            return False, acc_msg
+
+        asset_issues: list[str] = []
+        all_tracked = set(self._initial_asset_totals.keys()) | set(self._system_asset_deltas.keys()) | {
+            aid for _, aid in self._inventory.keys()
+        }
+        for aid in sorted(all_tracked):
+            current = sum(qty for (_, a), qty in self._inventory.items() if a == aid)
+            expected = self._initial_asset_totals.get(aid, 0.0) + self._system_asset_deltas.get(aid, 0.0)
+            if abs(current - expected) > 1e-6:
+                asset_issues.append(f"{aid}: 实有 {current} vs 预期 {expected}")
+
+        if asset_issues:
+            return False, "实物资产守恒异常: " + "; ".join(asset_issues)
+        return True, f"{acc_msg}；实物资产守恒通过（已校验 {len(all_tracked)} 种资产）"

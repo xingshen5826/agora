@@ -1,0 +1,18 @@
+# Secrets & local API profiles (NEVER commit!)
+.env
+.agora_profiles.json
+
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local simulation outputs, snapshots & release archives
+sim_outputs/
+snapshots/
+agora_session_log.json
+*.zip
+.DS_Store
+Thumbs.db
