@@ -1,12 +1,32 @@
-# Agora Engine（城邦广场）v1.4
+# Agora Engine（城邦广场）v2.0-alpha（含 v1.4 稳定核心）
 
-**无界面可运行（Headless-First）· 100% 复式守恒 · 极度可定制的政治经济沙盒引擎**
+**可嵌入 · 无界面可运行（Headless-First）· 100% 复式守恒 · 全 JSON 浏览器协议的通用政治经济沙盒内核**
 
-Agora 是一个纯 Python 打造的城邦政治经济沙盒内核：规则与美术彻底解耦，所有城邦共用一本统一复式总账，原生内置 15 条经济学/精算定价公式与多方金融外交工具箱，支持自由定制世界预设，也支持 12 个独立大模型 Agent 自主结盟、贸易、金融博弈与战争演化。
+Agora 是一个纯 Python 打造的城邦政治经济沙盒引擎：规则与展示层彻底解耦，既可独立运行 12 国大模型自主演化，也可作为**嵌入式经济与金融内核**接入任意外部策略游戏或浏览器前端。
 
 ---
 
-## 核心特性（v1.4）
+## v2.0 通用嵌入式底座（供外部游戏/浏览器前端接入）
+
+1. **五大类全配方化商品引擎**（`agora_engine/core/catalog.py` + `presets/catalog_v2_default.json`）
+   - 零代码新增商品与 Leontief 投入产出配方，自动注册进统一总账并按 `survival / industrial / luxury / precious_mineral / city_special` 五大原型路由数学公式。
+2. **多货币与三模式外汇引擎**（`agora_engine/core/fx.py` + `presets/currencies_v2_default.json`）
+   - 原生支持 ≥5 种自定义货币（默认内置 6 种，单币种时无缝退化兼容 v1.4），支持 `pegged`（固定锚定+储备枯竭脱锚）、`macro_float`（PPP+IRP+贸易顺逆差浮动）、`amm_pool`（恒定乘积做市池）按币种或全局自由切换，逐币种 100% 复式守恒。
+3. **三层模块化功能开关**（`agora_engine/core/features.py` + `presets/features_*.json`）
+   - **Layer 1 核心层（常开）** / **Layer 2 进阶策略层（可开关）** / **Layer 3 华尔街 DLC 层（可开关）**，支持按单项 `overrides` 细粒度覆盖。
+4. **浏览器友好全 JSON 协议**（`agora_engine/core/browser_json.py`）
+   - 一键将三层开关、配方目录、多货币汇率、世界状态与可用动作表导出为纯 JSON（`export_browser_bundle`），并提供前端动作校验器（`validate_browser_action`），可直接对接 HTTP/WebSocket 后端或 Pyodide 浏览器内运行。
+
+### 快速验证 v2.0 通用底座与导出浏览器 JSON 样本
+
+```bash
+python -c "import tests.test_v2_universal as t2; t2.test_v2_catalog_recipes_and_archetype_routing(); t2.test_v2_fx_six_currencies_and_three_regimes(); t2.test_v2_feature_layers_and_browser_json_export(); print('V2.0 ALL PASSED')"
+```
+运行后会在 `sim_outputs/v2_browser_bundle_sample.json` 生成一份完整的浏览器纯 JSON 数据包样本。
+
+---
+
+## 核心特性（v1.4 稳定闭环）
 
 - **统一复式总账与守恒校验**：现金、债权债务、在途物资与人才独占严格守恒；银行存款负债与自有净权益彻底拆账。
 - **五大比较优势城邦**：农业、科技、贸易、金融、军事各有专精，合作出于效率而非强制垄断。

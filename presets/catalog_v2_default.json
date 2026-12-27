@@ -1,0 +1,150 @@
+{
+  "schema_version": "2.0",
+  "description": "Agora v2.0 通用配方化商品目录模板。开发者/朋友可直接在此增删任意商品与配方，无需改动引擎代码。",
+  "products": [
+    {
+      "asset_id": "grain",
+      "display_name": "基础粮食",
+      "archetype": "survival",
+      "tier": 1,
+      "base_price": 15.0,
+      "exchange_mandatory": false,
+      "perishable": true,
+      "spoilage_rate": 0.02,
+      "recipe": {
+        "inputs": {},
+        "output_qty": 10.0,
+        "labor_per_batch": 120.0,
+        "land_required": 20.0,
+        "max_batches_per_week": 10
+      }
+    },
+    {
+      "asset_id": "grain_t4",
+      "display_name": "精制高阶粮",
+      "archetype": "survival",
+      "tier": 4,
+      "base_price": 26.0,
+      "exchange_mandatory": true,
+      "perishable": true,
+      "spoilage_rate": 0.012,
+      "happiness_per_unit": 0.015,
+      "exclusive_to_roles": ["agriculture"],
+      "recipe": {
+        "inputs": {"grain": 2.0},
+        "output_qty": 1.5,
+        "labor_per_batch": 80.0,
+        "max_batches_per_week": 6
+      }
+    },
+    {
+      "asset_id": "infra_t4",
+      "display_name": "高阶基建建材",
+      "archetype": "industrial",
+      "tier": 4,
+      "base_price": 32.0,
+      "exchange_mandatory": true,
+      "integrity_repair_per_unit": 0.03,
+      "recipe": {
+        "inputs": {"fuel": 1.0},
+        "output_qty": 2.0,
+        "labor_per_batch": 100.0,
+        "max_batches_per_week": 5
+      }
+    },
+    {
+      "asset_id": "arms_t4",
+      "display_name": "制式重型军械",
+      "archetype": "industrial",
+      "tier": 4,
+      "base_price": 48.0,
+      "exchange_mandatory": true,
+      "combat_bonus_per_unit": 0.04,
+      "exclusive_to_roles": ["military", "tech"],
+      "recipe": {
+        "inputs": {"infra_t4": 1.0, "fuel": 1.0},
+        "output_qty": 1.5,
+        "labor_per_batch": 120.0,
+        "max_batches_per_week": 4
+      }
+    },
+    {
+      "asset_id": "culture_t4",
+      "display_name": "典藏艺术与文娱品",
+      "archetype": "luxury",
+      "tier": 4,
+      "base_price": 34.0,
+      "exchange_mandatory": true,
+      "happiness_per_unit": 0.035,
+      "recipe": {
+        "inputs": {"grain": 1.0},
+        "output_qty": 1.5,
+        "labor_per_batch": 90.0,
+        "max_batches_per_week": 5
+      }
+    },
+    {
+      "asset_id": "bullion",
+      "display_name": "标准金锭",
+      "archetype": "precious_mineral",
+      "tier": 5,
+      "base_price": 85.0,
+      "exchange_mandatory": true,
+      "collateral_ratio": 0.75,
+      "raid_risk_mult": 2.2,
+      "recipe": {
+        "inputs": {"infra_t4": 0.5},
+        "output_qty": 1.0,
+        "labor_per_batch": 100.0,
+        "max_batches_per_week": 3
+      }
+    },
+    {
+      "asset_id": "fuel",
+      "display_name": "精炼石油与煤炭",
+      "archetype": "precious_mineral",
+      "tier": 3,
+      "base_price": 25.0,
+      "exchange_mandatory": true,
+      "raid_risk_mult": 1.3,
+      "recipe": {
+        "inputs": {},
+        "output_qty": 3.0,
+        "labor_per_batch": 90.0,
+        "max_batches_per_week": 4
+      }
+    },
+    {
+      "asset_id": "steam_engine",
+      "display_name": "工业蒸汽机（自定义工业品示例）",
+      "archetype": "industrial",
+      "tier": 6,
+      "base_price": 120.0,
+      "exchange_mandatory": true,
+      "integrity_repair_per_unit": 0.08,
+      "exclusive_to_roles": ["tech"],
+      "recipe": {
+        "inputs": {"infra_t4": 2.0, "fuel": 3.0},
+        "output_qty": 1.0,
+        "labor_per_batch": 150.0,
+        "max_batches_per_week": 3
+      }
+    },
+    {
+      "asset_id": "aether_lens",
+      "display_name": "学院星象透镜（城市专属特产示例）",
+      "archetype": "city_special",
+      "tier": 7,
+      "base_price": 180.0,
+      "exchange_mandatory": true,
+      "happiness_per_unit": 0.06,
+      "exclusive_to_polises": ["tech_academy"],
+      "recipe": {
+        "inputs": {"bullion": 1.0, "infra_t4": 1.0},
+        "output_qty": 1.0,
+        "labor_per_batch": 140.0,
+        "max_batches_per_week": 2
+      }
+    }
+  ]
+}

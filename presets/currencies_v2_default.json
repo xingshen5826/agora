@@ -1,0 +1,74 @@
+{
+  "schema_version": "2.0",
+  "description": "Agora v2.0 多货币与三模式外汇配置表（默认 6 种货币，支持任意增删；支持 pegged / macro_float / amm_pool 按币种独立或全局切换）。",
+  "base_currency": "GLD",
+  "dealer_id": "fx_clearing_pool",
+  "currencies": [
+    {
+      "code": "GLD",
+      "name": "国际结算金本位基准币",
+      "issuer_polis": "world_gold",
+      "regime": "pegged",
+      "rate_to_base": 1.0,
+      "peg_target_rate": 1.0,
+      "fx_reserve_base": 100000.0,
+      "min_reserve_threshold": 0.0,
+      "base_spread": 0.004
+    },
+    {
+      "code": "CRN",
+      "name": "王冠金融币（默认金本位锚定）",
+      "issuer_polis": "fin_crown",
+      "regime": "pegged",
+      "rate_to_base": 1.0,
+      "peg_target_rate": 1.0,
+      "fx_reserve_base": 2500.0,
+      "min_reserve_threshold": 500.0,
+      "base_spread": 0.006
+    },
+    {
+      "code": "MRC",
+      "name": "商汇贸易币（默认 AMM 做市池）",
+      "issuer_polis": "fin_mercantile",
+      "regime": "amm_pool",
+      "rate_to_base": 1.0,
+      "peg_target_rate": 1.0,
+      "fx_reserve_base": 2000.0,
+      "min_reserve_threshold": 400.0,
+      "base_spread": 0.006
+    },
+    {
+      "code": "IRN",
+      "name": "铁壁军工币（默认宏观基本面浮动）",
+      "issuer_polis": "mil_iron",
+      "regime": "macro_float",
+      "rate_to_base": 0.95,
+      "peg_target_rate": 0.95,
+      "fx_reserve_base": 1200.0,
+      "min_reserve_threshold": 300.0,
+      "base_spread": 0.010
+    },
+    {
+      "code": "GRN",
+      "name": "农盟谷物币（默认宏观基本面浮动）",
+      "issuer_polis": "agr_north",
+      "regime": "macro_float",
+      "rate_to_base": 1.02,
+      "peg_target_rate": 1.02,
+      "fx_reserve_base": 1800.0,
+      "min_reserve_threshold": 350.0,
+      "base_spread": 0.008
+    },
+    {
+      "code": "ARC",
+      "name": "学院科技币（默认宏观基本面浮动）",
+      "issuer_polis": "tech_academy",
+      "regime": "macro_float",
+      "rate_to_base": 1.10,
+      "peg_target_rate": 1.10,
+      "fx_reserve_base": 1600.0,
+      "min_reserve_threshold": 350.0,
+      "base_spread": 0.008
+    }
+  ]
+}
