@@ -1,4 +1,18 @@
-# Agora Engine v1.4 依赖清单（纯引擎 Mock 模式仅需 Python 3.11+ 标准库）
-# 接入大模型 API（DeepSeek / 通义千问 / Kimi / GLM 等）需要以下两个轻量包：
+# Agora Engine 完整第三方依赖清单（Python 3.11+）
+# 给朋友或 AI Agent 使用：执行 `pip install -r requirements.txt` 即可自动装齐全部依赖
+
+# --- 核心引擎必装（复式总账、精算模型、双向拍卖、配置解析） ---
+abcFinance>=0.1.1
+aggregate>=2.1.0
+numpy>=1.26.0
+numpy-financial>=1.1.0
+pymarket>=0.7.6
+PyYAML>=6.0.0
+
+# --- 大模型 12-Agent 自主模拟必装（仅跑 Mock 可不填 Key，但建议一并安装） ---
 openai>=1.30.0
 python-dotenv>=1.0.0
+
+# --- 可选：数据分析与纯代码折线图复盘 ---
+matplotlib>=3.8.0
+pandas>=2.2.0
