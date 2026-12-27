@@ -141,3 +141,206 @@ def validate_browser_action(payload: dict[str, Any], features: FeatureFlags) -> 
     if not features.is_action_allowed(action):
         return False, f"action_disabled_by_feature_flags:{action}"
     return True, "ok"
+
+
+class AgoraEmbeddedSession:
+    """面向外部游戏/浏览器前端的双向实时 JSON 接入会话（Inbound + Outbound）。
+
+    - Inbound (外部游戏 -> Agora):
+      1. ingest_external_state(patch_json): 实时同步外部城市产出、人口、战损、资源增减（走总账守恒）；
+      2. submit_action(action_json): 接收前端 JSON 动作指令（按 1/2/3 层开关校验；回合制先入队、连续制可即刻执行）；
+      3. mark_player_ready(polis_id) / tick_step(...): 兼容“全员点击下一周”回合制与连续时钟模式。
+    - Outbound (Agora -> 外部游戏):
+      1. export_snapshot(): 输出完整纯 JSON 快照（含时间/就绪状态、三层开关、配方目录、汇率与城邦账本）；
+      2. pop_events(): 拉取并清空增量 JSON 事件流，供浏览器前端实时弹窗/动画渲染。
+    """
+
+    def __init__(
+        self,
+        *,
+        ws: WorldState,
+        bus: Any,
+        features: FeatureFlags,
+        catalog: ProductCatalog | None = None,
+        fx_desk: MultiCurrencyFXDesk | None = None,
+        time_mode: str = "turn_based",
+        human_players: list[str] | None = None,
+    ) -> None:
+        from .time_adapter import DualTimeController, TimeMode
+
+        self.ws = ws
+        self.bus = bus
+        self.features = features
+        self.catalog = catalog
+        self.fx_desk = fx_desk
+        if self.catalog is not None:
+            self.catalog.sync_to_world(self.ws)
+        self.time_ctrl = DualTimeController(
+            ws.clock,
+            mode=TimeMode(time_mode),
+            human_players=human_players,
+        )
+        self.queued_actions: list[dict[str, Any]] = []
+        self.event_buffer: list[dict[str, Any]] = []
+        self._tx_seq = 0
+
+    def _next_tx(self, tag: str) -> str:
+        self._tx_seq += 1
+        return f"emb:{tag}:{self._tx_seq}"
+
+    def ingest_external_state(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """接收外部浏览器项目发来的实时状态同步（如城建产出、外部战斗伤亡、现金/物资变更）。"""
+        from .bus import Effect, ProduceOrConsumeEffect, SystemCashEffect
+        from .schema import AssetId, to_gold
+
+        applied: list[str] = []
+        effs: list[Effect] = []
+        for pid_s, upd in (patch.get("polises") or {}).items():
+            if pid_s not in self.ws.profiles or not isinstance(upd, dict):
+                continue
+            pid = PolisId(pid_s)
+            prof = self.ws.profiles[pid]
+            if "population_delta" in upd:
+                prof.population.population = max(0, int(prof.population.population + int(upd["population_delta"])))
+                applied.append(f"{pid_s}:pop")
+            if "troops_delta" in upd:
+                prof.params.troops = max(0, int(prof.params.troops + int(upd["troops_delta"])))
+                applied.append(f"{pid_s}:troops")
+            if "facility_integrity" in upd:
+                prof.params.facility_integrity = max(0.0, min(1.0, float(upd["facility_integrity"])))
+                applied.append(f"{pid_s}:integrity")
+            if "cash_delta" in upd and float(upd["cash_delta"]) != 0.0:
+                effs.append(
+                    SystemCashEffect(
+                        tx_id=self._next_tx(f"extcash_{pid_s}"),
+                        polis_id=pid,
+                        delta=to_gold(float(upd["cash_delta"])),
+                        reason=str(upd.get("reason", "外部游戏实时现金同步")),
+                    )
+                )
+                applied.append(f"{pid_s}:cash")
+            for asset_id, qty_delta in (upd.get("inventory_deltas") or {}).items():
+                qd = float(qty_delta)
+                if qd == 0.0:
+                    continue
+                if self.catalog is not None:
+                    self.catalog.sync_to_world(self.ws)
+                effs.append(
+                    ProduceOrConsumeEffect(
+                        tx_id=self._next_tx(f"extinv_{pid_s}_{asset_id}"),
+                        polis_id=pid,
+                        asset_id=AssetId(str(asset_id)),
+                        delta=qd,
+                        reason=str(upd.get("reason", f"外部游戏同步物资 {asset_id}")),
+                    )
+                )
+                applied.append(f"{pid_s}:{asset_id}")
+        if effs:
+            self.bus.apply_effects(effs)
+        ev = {"type": "external_state_ingested", "week": self.time_ctrl.current_week, "applied": applied}
+        self.event_buffer.append(ev)
+        ok, msg = self.ws.verify_all_conservation()
+        return {"ok": ok, "applied": applied, "conservation_msg": msg}
+
+    def submit_action(self, action_payload: dict[str, Any]) -> dict[str, Any]:
+        """接收前端玩家/AI 提交的 JSON 动作指令：按三层功能开关校验并入队或即刻执行。"""
+        ok, reason = validate_browser_action(action_payload, self.features)
+        if not ok:
+            return {"ok": False, "reason": reason}
+        if self.time_ctrl.mode.value == "turn_based":
+            self.queued_actions.append(dict(action_payload))
+            return {
+                "ok": True,
+                "status": "queued_for_next_turn",
+                "queue_length": len(self.queued_actions),
+            }
+        return self._execute_single_action(action_payload)
+
+    def _execute_single_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        from .catalog import execute_recipe_production
+
+        polis_id = str(payload["polis_id"])
+        action = str(payload["action"])
+        params = payload.get("params") or {}
+
+        if action == "produce_recipe" and self.catalog is not None:
+            res = execute_recipe_production(
+                self.ws,
+                self.bus,
+                self.catalog,
+                polis_id=polis_id,
+                asset_id=str(params.get("asset_id", "")),
+                desired_batches=int(params.get("batches", 1)),
+                tx_prefix=self._next_tx("rcp"),
+            )
+            ev = {"type": "recipe_produced", "polis_id": polis_id, "asset_id": res.asset_id, "output": res.output_produced, "limiting": res.limiting_factor}
+            self.event_buffer.append(ev)
+            return {"ok": res.batches_executed > 0, "result": ev}
+
+        if action == "fx_convert" and self.fx_desk is not None:
+            rec = self.fx_desk.convert(
+                trader_id=polis_id,
+                sell_currency=str(params.get("sell_currency", "GLD")),
+                buy_currency=str(params.get("buy_currency", "CRN")),
+                sell_amount=float(params.get("amount", 0.0)),
+                week=self.time_ctrl.current_week,
+            )
+            if rec is None:
+                return {"ok": False, "reason": "fx_conversion_rejected"}
+            ev = {"type": "fx_converted", "tx_id": rec.tx_id, "trader": polis_id, "sold": f"{rec.sell_amount} {rec.sell_currency}", "bought": f"{rec.buy_amount} {rec.buy_currency}", "rate": rec.effective_rate}
+            self.event_buffer.append(ev)
+            return {"ok": True, "result": ev}
+
+        ev = {"type": "action_acknowledged", "polis_id": polis_id, "action": action, "params": params}
+        self.event_buffer.append(ev)
+        return {"ok": True, "result": ev}
+
+    def mark_player_ready(self, polis_id: str, *, auto_advance: bool = True) -> dict[str, Any]:
+        """回合制前端点击“下一周”入口：全员就绪时自动按确定性阶段统一结算并推进 1 整周。"""
+        st = self.time_ctrl.mark_player_ready(polis_id)
+        if auto_advance and st["all_ready"]:
+            step = self.advance_turn(force=True)
+            return {"ready_status": st, "step_report": step}
+        return {"ready_status": st, "step_report": None}
+
+    def advance_turn(self, *, force: bool = False) -> dict[str, Any]:
+        """执行回合制确定性整周结算：先清空本回合队列动作，再推进 1 整周并校验守恒。"""
+        rep = self.time_ctrl.advance_turn(force=force, weeks=1)
+        if not rep.advanced:
+            return {"advanced": False, "waiting_for_players": rep.waiting_for_players}
+
+        executed = [self._execute_single_action(a) for a in self.queued_actions]
+        self.queued_actions.clear()
+        ok, msg = self.ws.verify_all_conservation()
+        ev = {
+            "type": "turn_advanced",
+            "from_week": rep.previous_week,
+            "to_week": rep.current_week,
+            "actions_settled": len(executed),
+            "conservation_ok": ok,
+        }
+        self.event_buffer.append(ev)
+        return {
+            "advanced": True,
+            "current_week": rep.current_week,
+            "pro_rata_weeks": rep.pro_rata_weeks,
+            "phases_executed": rep.phases_executed,
+            "actions_settled": len(executed),
+            "conservation": [ok, msg],
+        }
+
+    def pop_events(self) -> list[dict[str, Any]]:
+        out = list(self.event_buffer)
+        self.event_buffer.clear()
+        return out
+
+    def export_snapshot(self) -> dict[str, Any]:
+        bundle = export_browser_bundle(
+            ws=self.ws,
+            features=self.features,
+            catalog=self.catalog,
+            fx_desk=self.fx_desk,
+        )
+        bundle["time_status"] = self.time_ctrl.status_dict()
+        bundle["queued_actions_count"] = len(self.queued_actions)
+        return bundle

@@ -1,0 +1,10 @@
+{
+  "preset_name": "Custom - 自定义混搭示例（Layer 1 核心常开 + 自由单选部分 Layer 2/3 工具）",
+  "enable_advanced": false,
+  "enable_dlc": false,
+  "overrides": {
+    "public_war_bonds": true,
+    "bilateral_war_hedge_bundle": true,
+    "multi_currency_fx_engine": true
+  }
+}

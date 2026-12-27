@@ -1,20 +1,77 @@
-"""多主体复式总账适配层（基于 abcFinance · Apache-2.0）。
+"""多主体复式总账适配层（默认纯 Python 标准库零依赖实现，可选 abcFinance · Apache-2.0 对照）。
 
 解决 T01 与第 3.3 节的全部会计要求：
-- 每个城邦拥有独立的 abcFinance.Ledger（资产：现金、应收贷款、存货；负债：应付贷款；权益：净资产；损益：利息收入、利息支出、债务豁免损益、减值准备）。
-- 跨城邦交易原子入账，支持幂等交易号（重复发送同一笔还款指令不会二次扣款）。
+- 每个城邦拥有独立的复式总账（资产：现金、应收贷款；负债：应付贷款、减值准备；权益：净资产；损益：利息与豁免）；
+- 默认采用内置 PurePythonLedger（零第三方依赖，方便直接嵌入浏览器/Pyodide 或轻量后端）；
+  若本地开发需要与 abcFinance 交叉验证，可设置环境变量 AGORA_USE_ABCFINANCE=1；
+- 跨城邦交易原子入账，支持幂等交易号（重复发送同一笔还款指令不会二次扣款）；
 - 严格区分“债权人单方计提减值”与“双方正式豁免债务”：单方减值绝不抹去债务人应付余额。
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any
 
-from abcFinance import Ledger
+
+class PurePythonLedger:
+    """100% 纯 Python 标准库复式记账本（与 abcFinance.Ledger 接口完全等价，强制借贷必相等）。"""
+
+    def __init__(self) -> None:
+        self._debit_totals: dict[str, float] = {}
+        self._credit_totals: dict[str, float] = {}
+        self.entries: list[dict[str, Any]] = []
+
+    def _ensure_accounts(self, names: list[str]) -> None:
+        for n in names:
+            self._debit_totals.setdefault(n, 0.0)
+            self._credit_totals.setdefault(n, 0.0)
+
+    def make_asset_accounts(self, names: list[str]) -> None:
+        self._ensure_accounts(names)
+
+    def make_liability_accounts(self, names: list[str]) -> None:
+        self._ensure_accounts(names)
+
+    def make_flow_accounts(self, names: list[str]) -> None:
+        self._ensure_accounts(names)
+
+    def book(
+        self,
+        debit: list[tuple[str, float]],
+        credit: list[tuple[str, float]],
+        text: str = "",
+    ) -> None:
+        d_sum = sum(float(a) for _, a in debit)
+        c_sum = sum(float(a) for _, a in credit)
+        if abs(d_sum - c_sum) > 1e-6:
+            raise ValueError(f"复式分录借贷不平衡: debit={d_sum} vs credit={c_sum} ({text})")
+        for acc, amt in debit:
+            self._debit_totals[acc] = self._debit_totals.get(acc, 0.0) + float(amt)
+        for acc, amt in credit:
+            self._credit_totals[acc] = self._credit_totals.get(acc, 0.0) + float(amt)
+        self.entries.append({"debit": list(debit), "credit": list(credit), "text": text})
+
+    def get_balance(self, account: str) -> tuple[str, float]:
+        net = self._debit_totals.get(account, 0.0) - self._credit_totals.get(account, 0.0)
+        if abs(net) <= 1e-9:
+            return ("DEBIT", 0.0)
+        return ("DEBIT", net) if net > 0 else ("CREDIT", -net)
 
 
-def _signed_balance(ledger: Ledger, account: str, normal_side: str) -> float:
+def _create_ledger() -> Any:
+    if os.getenv("AGORA_USE_ABCFINANCE", "").strip() == "1":
+        try:
+            from abcFinance import Ledger as AbcLedger
+
+            return AbcLedger()
+        except ImportError:
+            pass
+    return PurePythonLedger()
+
+
+def _signed_balance(ledger: Any, account: str, normal_side: str) -> float:
     side, amount = ledger.get_balance(account)
     side_name = getattr(side, "name", str(side)).upper()
     if amount == 0:
@@ -26,7 +83,7 @@ def _signed_balance(ledger: Ledger, account: str, normal_side: str) -> float:
 class PolisBook:
     polis_id: str
     name: str
-    ledger: Ledger
+    ledger: Any
 
     def cash(self) -> float:
         return _signed_balance(self.ledger, "cash", "DEBIT")
@@ -72,7 +129,7 @@ class MultiPolisAccounting:
     def register_polis(self, polis_id: str, name: str, initial_cash: float = 0.0) -> PolisBook:
         if polis_id in self.books:
             raise ValueError(f"城邦 {polis_id} 已存在")
-        ledger = Ledger()
+        ledger = _create_ledger()
         ledger.make_asset_accounts(["cash", "loans_receivable"])
         ledger.make_liability_accounts(["loans_payable", "impairment_allowance"])
         ledger.make_flow_accounts(

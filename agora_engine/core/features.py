@@ -24,14 +24,14 @@ LAYER1_CORE_FEATURES: tuple[str, ...] = (
     "diplomacy_4d_ledger",
     "basic_war_and_reparations",
     "recipe_catalog_core",
+    "standing_war_and_transit_insurance",  # 零门槛保险：下放回 Layer 1 盘活金融与冲突博弈
+    "cross_hub_arbitrage",                 # 后台自动价差套利：下放回 Layer 1 防止现货横盘死水
 )
 
 LAYER2_ADVANCED_FEATURES: tuple[str, ...] = (
-    "standing_war_and_transit_insurance",
     "bullion_collateral_pledge",
     "grain_offtake_contracts",
     "tech_advisor_lease",
-    "cross_hub_arbitrage",
     "public_war_bonds",
     "reparation_installments_and_casus_belli",
     "luxury_happiness_and_city_specials",
@@ -92,6 +92,25 @@ class FeatureFlags:
     def full_dlc(cls) -> "FeatureFlags":
         """完整大师/DLC 模式：全部三层开启。"""
         return cls(enable_advanced=True, enable_dlc=True)
+
+    @classmethod
+    def custom(cls, enable_features: list[str] | tuple[str, ...] | set[str]) -> "FeatureFlags":
+        """自定义混搭模式：Layer 1 常开，用户可从 Layer 2 和 Layer 3 中自由挑选任意单个工具开启。"""
+        toggleable = set(LAYER2_ADVANCED_FEATURES) | set(LAYER3_DLC_FEATURES)
+        chosen = {str(f).strip() for f in enable_features if str(f).strip() in toggleable}
+        return cls(
+            enable_advanced=False,
+            enable_dlc=False,
+            overrides={f: True for f in sorted(chosen)},
+        )
+
+    @staticmethod
+    def list_toggleable_features() -> dict[str, list[str]]:
+        """返回前端自定义复选框菜单所需的全部可自由勾选功能列表。"""
+        return {
+            "layer2_advanced": list(LAYER2_ADVANCED_FEATURES),
+            "layer3_dlc": list(LAYER3_DLC_FEATURES),
+        }
 
     def is_enabled(self, feature_name: str) -> bool:
         if feature_name in LAYER1_CORE_FEATURES:

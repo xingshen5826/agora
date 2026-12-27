@@ -1,28 +1,40 @@
-# Agora Engine（城邦广场）v2.0-alpha（含 v1.4 稳定核心）
+# Agora Engine（城邦广场）v2.0.0 正式版
 
-**可嵌入 · 无界面可运行（Headless-First）· 100% 复式守恒 · 全 JSON 浏览器协议的通用政治经济沙盒内核**
+**零第三方强依赖 · 浏览器/Pyodide 直接可跑 · 100% 复式守恒 · 全 JSON 双向实时协议的通用政治经济沙盒内核**
 
-Agora 是一个纯 Python 打造的城邦政治经济沙盒引擎：规则与展示层彻底解耦，既可独立运行 12 国大模型自主演化，也可作为**嵌入式经济与金融内核**接入任意外部策略游戏或浏览器前端。
+Agora 是一个纯 Python 标准库打造的城邦政治经济沙盒内核：规则与展示层彻底解耦，既可独立运行 12 国大模型自主演化，也可作为**嵌入式经济与金融内核**无缝植入任意外部策略游戏或浏览器前端（同时支持连续时钟与回合制“全员点击下一周”）。
 
 ---
 
-## v2.0 通用嵌入式底座（供外部游戏/浏览器前端接入）
+## v2.0.0 通用嵌入式底座（供外部游戏 / 浏览器前端直接接入）
 
-1. **五大类全配方化商品引擎**（`agora_engine/core/catalog.py` + `presets/catalog_v2_default.json`）
-   - 零代码新增商品与 Leontief 投入产出配方，自动注册进统一总账并按 `survival / industrial / luxury / precious_mineral / city_special` 五大原型路由数学公式。
-2. **多货币与三模式外汇引擎**（`agora_engine/core/fx.py` + `presets/currencies_v2_default.json`）
-   - 原生支持 ≥5 种自定义货币（默认内置 6 种，单币种时无缝退化兼容 v1.4），支持 `pegged`（固定锚定+储备枯竭脱锚）、`macro_float`（PPP+IRP+贸易顺逆差浮动）、`amm_pool`（恒定乘积做市池）按币种或全局自由切换，逐币种 100% 复式守恒。
-3. **三层模块化功能开关**（`agora_engine/core/features.py` + `presets/features_*.json`）
-   - **Layer 1 核心层（常开）** / **Layer 2 进阶策略层（可开关）** / **Layer 3 华尔街 DLC 层（可开关）**，支持按单项 `overrides` 细粒度覆盖。
-4. **浏览器友好全 JSON 协议**（`agora_engine/core/browser_json.py`）
-   - 一键将三层开关、配方目录、多货币汇率、世界状态与可用动作表导出为纯 JSON（`export_browser_bundle`），并提供前端动作校验器（`validate_browser_action`），可直接对接 HTTP/WebSocket 后端或 Pyodide 浏览器内运行。
+1. **零第三方强依赖（纯 Python 标准库即开即跑）**
+   - 复式总账（`PurePythonLedger`）与复合泊松精算分布已全部内置纯 Python 实现，无需 `pip install` 任何重型库即可直接跑在浏览器 Pyodide 或轻量后端（本地研究仍保留 `abcFinance` / `aggregate` 可选对照开关）。
+2. **五大类全配方化商品引擎**（`agora_engine/core/catalog.py` + `presets/catalog_v2_default.json`）
+   - 零代码新增商品与 Leontief 投入产出配方，自动注册进统一总账并按 `survival / industrial / luxury / precious_mineral / city_special` 五大原型自动路由数学公式。
+3. **多货币与三模式外汇引擎**（`agora_engine/core/fx.py` + `presets/currencies_v2_default.json`）
+   - 原生支持 ≥5 种自定义货币（默认内置 6 种 `GLD/CRN/MRC/IRN/GRN/ARC`，单币种时无缝退化兼容 v1.4），支持 `pegged`（固定锚定+储备枯竭脱锚）、`macro_float`（PPP+IRP+贸易顺逆差浮动）、`amm_pool`（恒定乘积做市池）按币种或全局自由切换，逐币种 100% 复式守恒。
+4. **三层模块化 + 自定义混搭功能开关**（`agora_engine/core/features.py` + `presets/features_*.json`）
+   - **Layer 1 核心层（常开）**：含复式总账、现货交易所、基础存贷、主权评级、常设保险、跨所套利、四维外交与基础配方；
+   - **Layer 2 进阶层（可一键开关）** / **Layer 3 华尔街 DLC 层（可一键开关）**；
+   - **Custom 自定义混搭模式**：`FeatureFlags.custom([...])` 或 `--feature-tier custom --enable-features ...`，可从 Layer 2/3 中像点菜一样自由勾选任意单个工具。
+5. **双向实时 JSON 接入会话 + 双时间模式**（`agora_engine/core/browser_json.py` + `agora_engine/core/time_adapter.py`）
+   - `AgoraEmbeddedSession` 支持外部项目实时同步数据（`ingest_external_state`）、提交 JSON 动作（`submit_action`）、拉取增量事件流（`pop_events`）与导出完整纯 JSON 快照（`export_snapshot`）；
+   - `DualTimeController` 原生兼容**连续时钟（600标准秒=1周）**与**回合制“全员点击下一周”（就绪屏障 + 确定性五阶段清算）**。
 
-### 快速验证 v2.0 通用底座与导出浏览器 JSON 样本
+### 零依赖一键自检（全部 9 项 v2.0 + v1.4 单元测试）
 
 ```bash
-python -c "import tests.test_v2_universal as t2; t2.test_v2_catalog_recipes_and_archetype_routing(); t2.test_v2_fx_six_currencies_and_three_regimes(); t2.test_v2_feature_layers_and_browser_json_export(); print('V2.0 ALL PASSED')"
+python -c "import tests.test_v2_universal as t2, tests.test_v14_tools as t14; t2.test_v2_catalog_recipes_and_archetype_routing(); t2.test_v2_fx_six_currencies_and_three_regimes(); t2.test_v2_feature_layers_and_browser_json_export(); t2.test_v2_zero_dep_bidirectional_and_dual_time(); t14.test_multilateral_diplomacy_4d_and_dependency(); t14.test_bilateral_war_hedge_and_joint_settlement(); t14.test_reconstruction_tech_swap_and_excluded_buyer(); t14.test_exile_restoration_with_overseas_deposit_and_debt_preservation(); t14.test_futures_convenience_yield_and_cpi_inflation(); print('ALL 9 V2.0 TESTS PASSED!')"
 ```
-运行后会在 `sim_outputs/v2_browser_bundle_sample.json` 生成一份完整的浏览器纯 JSON 数据包样本。
+
+### 按难度/混搭/汇率模式运行 12 国沙盒
+
+```bash
+# 零费用 Mock 模式（支持 core / advanced / dlc / custom）
+python run_llm_12polis.py --mock --weeks 78 --feature-tier dlc --fx-regime mixed --out sim_outputs/v2_demo
+python run_llm_12polis.py --mock --weeks 78 --feature-tier custom --enable-features public_war_bonds,multi_currency_fx_engine
+```
 
 ---
 

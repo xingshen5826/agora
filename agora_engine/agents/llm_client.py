@@ -38,8 +38,23 @@ SYSTEM_PROMPT = """你是Agora 12城邦政治经济沙盒(共78周)的城邦最�
 - reconstruction_tech_swap: {"borrower":"战损或急需现金的科技持有邦id","tech_id":"技术id","principal":数,"max_grants":3,"excluded_buyers":[]}（战后重建低息贷款换有限次技术再许可权）
 - buy_tech_sublicense: {"right_id":"RECON-xxxx","price":数}（从再许可权持有人处购买第三方技术使用许可）
 - restore_from_exile: {"seller_id":null,"land_units":80}（仅EXILE流亡态可用:动用海外存款买地复国,保留原债务）
+- fx_convert: {"sell_currency":"GLD|CRN|MRC|IRN|GRN|ARC","buy_currency":"GLD|CRN|MRC|IRN|GRN|ARC","amount":数}（多货币外汇兑换,按当前汇率与点差实时换汇）
 3.【多极阵营上限与跨阵营合作】开局无预设阵营,**每个阵营最多容纳4个城邦**(满4国无法再加入,必须另建或加入其他阵营,天然形成三足或四足鼎立!)。入阵营享共同防御、贷款降息、科技八折与运费七五折;但阵营内可有分歧,跨阵营亦可开展深度的商业、技术与多方金融合作。
 4.【四维外交、战争、边境矿脉与天气】外交按军事互信/商业履约/金融信用/技术保密四维独立记账(见diplomacy_4d及断供依赖告警)。战争可夺22%赔款、20%粮仓、12%耕地乃至逼迫孤立弱国流亡(EXILE);多条跨界金矿/油田共享储量池。关注weather与pending_opportunity;diplomacy最多发2条。"""
+
+CORE_SYSTEM_PROMPT = """你是Agora 12城邦政治经济沙盒(共78周·Layer 1核心基础版)的城邦最高执政官。请严格代入self.persona性格、比较优势、现金流与地缘利益做出本周决策。
+12国静态名录(全图分东西两区,各有1座中央大宗交易所与1家主权金融银行):
+- 东区: agr_north(农业大邦), tech_academy(学术科技邦), trade_east(东港中央交易所), fin_crown(王冠金融银行), mil_iron(铁壁军事邦), mil_guard(雇佣护航军事邦)
+- 西区: agr_south(农业大邦), tech_forge(军工科技邦), tech_guild(工坊科技邦), trade_west(西市中央交易所), fin_mercantile(商汇金融银行), mil_vanguard(西境扩张军事邦)
+
+你必须只输出单个合法紧凑JSON对象(严禁Markdown代码块、多余换行或任何解释文字):
+{"market_orders":[{"asset":"grain|grain_t4|infra_t4|arms_t4|culture_t4|bullion|fuel","side":"buy|sell","hub":"trade_east|trade_west","price":0,"qty":0}],"borrow_request":{"amount":0,"purpose":"grain|upkeep|rd|war"},"deposit_action":{"bank_id":null,"amount":0},"advanced_finance":{"insurance_action":null},"faction_action":{"action":"none|create|join|leave","faction_name":null},"accept_opportunity":false,"dispute_response":"none","rd_action":{"start_tech_id":null,"buy_license_tech_id":null},"military_action":{"recruit_count":0,"hire_escort_from":null,"declare_war_on":null},"diplomacy":[{"to":"polis_id","message":"<=30字","intent":"ally|trade|warn|neutral"}],"reasoning":"<=35字"}
+
+核心规则(Layer 1基础版，含现货交易、基础存贷、常设保险、科研、阵营与军事):
+1.【中央大宗交易所】trade_east/trade_west撮合7品(grain、grain_t4、infra_t4、arms_t4、culture_t4、bullion、fuel);T4+高阶品与矿产强制走交易所;market_orders最多2笔;黄金无护航易被劫;系统自动执行跨所套利维持价差联动。
+2.【基础银行存贷与常设保险】所有存贷利率、主权信用评级(AAA~D)与保险费由系统实时精算(见public_world.institutional_rates与sovereign_ratings)。闲钱可存银行生息(deposit_action),缺钱可申请贷款(borrow_request),并可通过advanced_finance.insurance_action={"type":"war_property|transit_cargo","insurer_id":"fin_crown|fin_mercantile"}投保8周常设战争险或黄金运输险。本局已关闭期货、战争债、三方保理、双向对冲与多币种外汇等高阶衍生工具。
+3.【多极阵营上限与跨阵营合作】开局无预设阵营,**每个阵营最多容纳4个城邦**(满4国无法再加入)。入阵营享联防、降息、科技八折与运费七五折;跨阵营亦可开展商贸合作。
+4.【四维外交、战争、边境矿脉与天气】外交按军事/商业/金融/科技四维独立记账(见diplomacy_4d)。战争可夺22%赔款、20%粮仓、12%耕地乃至逼迫弱国流亡(EXILE);关注weather与pending_opportunity;diplomacy最多发2条。"""
 
 
 @dataclass
@@ -128,6 +143,7 @@ def _empty_decision(reason: str) -> dict[str, Any]:
             "reconstruction_tech_swap": None,
             "buy_tech_sublicense": None,
             "restore_from_exile": None,
+            "fx_convert": None,
         },
         "faction_action": {"action": "none", "faction_name": None},
         "accept_opportunity": False,
@@ -147,12 +163,13 @@ def _empty_decision(reason: str) -> dict[str, Any]:
 class PolisDecisionClient:
     """并发调用 OpenAI 兼容 API（DeepSeek / Qwen / Doubao / GLM）获取 12 城邦本周 JSON 决策。"""
 
-    def __init__(self, config: LLMConfig) -> None:
+    def __init__(self, config: LLMConfig, system_prompt: str | None = None) -> None:
         if not config.api_key:
             raise ValueError("未检测到 AGORA_API_KEY，请在 .env 中配置 API 密钥，或使用 --mock 离线干跑模式。")
         from openai import AsyncOpenAI
 
         self.config = config
+        self.system_prompt = system_prompt or SYSTEM_PROMPT
         self.client = AsyncOpenAI(
             base_url=config.api_base_url,
             api_key=config.api_key,
@@ -172,7 +189,7 @@ class PolisDecisionClient:
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": user_content},
             ],
             "response_format": {"type": "json_object"},
@@ -422,11 +439,12 @@ class MockPolisClient:
                     dec["military_action"]["recruit_count"] = 20
                 if w >= 8 and w % 12 == 0 and s["war_exhaustion"] < 0.40 and s["troops"] >= 220:
                     # 挑选军事互信最低的非盟友作为目标
-                    rels = v["my_relations"]
-                    target = min(rels.keys(), key=lambda k: rels[k]["mil_trust"])
-                    if rels[target]["mil_trust"] < 0.65:
-                        dec["military_action"]["declare_war_on"] = target
-                        dec["diplomacy"].append({"to": target, "message": "边境摩擦升级，我军即将采取军事行动。", "intent": "warn"})
+                    rels = (v.get("diplomacy_4d") or {}).get("relations") or {}
+                    if rels:
+                        target = min(rels.keys(), key=lambda k: rels[k].get("mil", 0.5))
+                        if rels[target].get("mil", 0.5) < 0.65:
+                            dec["military_action"]["declare_war_on"] = target
+                            dec["diplomacy"].append({"to": target, "message": "边境摩擦升级，我军即将采取军事行动。", "intent": "warn"})
 
             dec["reasoning"] = f"W{w} {s['role']} 常规自主决策"
             out[pid] = dec

@@ -89,17 +89,81 @@ def price_compound_with_aggregate(
     losses: list[float],
     probabilities: list[float],
     freq_type: str = "poisson",
+    use_external_aggregate: bool = False,
 ) -> dict[str, float]:
-    """调用开源精算库 aggregate（BSD-3-Clause）计算多笔独立航线/保单的复合损失分布均值、VaR95、TVaR95。"""
-    import aggregate as agg
+    """计算多笔独立航线/保单的复合损失分布均值、标准差、VaR95、TVaR95。
 
-    xs_str = " ".join(str(x) for x in losses)
-    ps_str = " ".join(str(p) for p in probabilities)
-    program = f"agg Portfolio {expected_claims} claims sev dhistogram xps [{xs_str}] [{ps_str}] {freq_type}"
-    port = agg.build(program)
+    默认采用纯 Python 标准库精确复合泊松卷积实现（零第三方依赖，适合浏览器/Pyodide）；
+    本地开发如需用开源库 `aggregate` 交叉核对，传入 use_external_aggregate=True 即可。
+    """
+    if use_external_aggregate:
+        import aggregate as agg
+
+        xs_str = " ".join(str(x) for x in losses)
+        ps_str = " ".join(str(p) for p in probabilities)
+        program = f"agg Portfolio {expected_claims} claims sev dhistogram xps [{xs_str}] [{ps_str}] {freq_type}"
+        port = agg.build(program)
+        return {
+            "expected_total_loss": round(float(port.est_m), 4),
+            "std_total_loss": round(float(port.est_sd), 4),
+            "var_95": round(float(port.q(0.95)), 4),
+            "tvar_95": round(float(port.tvar(0.95)), 4),
+        }
+
+    # 纯 Python 精确离散复合泊松分布（按 k=0..K_max 逐阶卷积，零外部依赖）
+    lam = max(0.0, float(expected_claims))
+    sev_dist: dict[float, float] = {}
+    for x, p in zip(losses, probabilities):
+        rx = round(float(x), 4)
+        sev_dist[rx] = sev_dist.get(rx, 0.0) + float(p)
+
+    # 理论解析均值与标准差（复合泊松精确公式：E[S]=lam*E[X], Var[S]=lam*E[X^2]）
+    e_x = sum(x * p for x, p in sev_dist.items())
+    e_x2 = sum((x * x) * p for x, p in sev_dist.items())
+    exact_mean = lam * e_x
+    exact_sd = math.sqrt(max(0.0, lam * e_x2))
+
+    # 离散卷积求分布分位数（VaR95 与 TVaR95）
+    max_k = min(35, max(12, int(lam + 6.0 * math.sqrt(max(1.0, lam)) + 4)))
+    conv: dict[float, float] = {0.0: 1.0}  # S_0 = 0
+    total_dist: dict[float, float] = {}
+    p_k = math.exp(-lam)
+    for k in range(max_k + 1):
+        if k > 0:
+            p_k = p_k * lam / k
+            next_conv: dict[float, float] = {}
+            for s_val, s_prob in conv.items():
+                if s_prob < 1e-12:
+                    continue
+                for x_val, x_prob in sev_dist.items():
+                    nv = round(s_val + x_val, 4)
+                    next_conv[nv] = next_conv.get(nv, 0.0) + s_prob * x_prob
+            conv = next_conv
+        for s_val, s_prob in conv.items():
+            total_dist[s_val] = total_dist.get(s_val, 0.0) + p_k * s_prob
+
+    pairs = sorted(total_dist.items(), key=lambda kv: kv[0])
+    cum = 0.0
+    var95 = pairs[-1][0] if pairs else 0.0
+    for val, pr in pairs:
+        cum += pr
+        if cum >= 0.95 - 1e-12:
+            var95 = val
+            break
+    tail_mass = 0.05
+    acc = 0.0
+    t_sum = 0.0
+    for val, pr in reversed(pairs):
+        take = min(pr, tail_mass - acc)
+        if take <= 0:
+            break
+        t_sum += val * take
+        acc += take
+    tvar95 = t_sum / acc if acc > 1e-9 else var95
+
     return {
-        "expected_total_loss": round(float(port.est_m), 4),
-        "std_total_loss": round(float(port.est_sd), 4),
-        "var_95": round(float(port.q(0.95)), 4),
-        "tvar_95": round(float(port.tvar(0.95)), 4),
+        "expected_total_loss": round(exact_mean, 4),
+        "std_total_loss": round(exact_sd, 4),
+        "var_95": round(var95, 4),
+        "tvar_95": round(tvar95, 4),
     }

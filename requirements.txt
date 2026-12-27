@@ -1,18 +1,15 @@
-# Agora Engine 完整第三方依赖清单（Python 3.11+）
-# 给朋友或 AI Agent 使用：执行 `pip install -r requirements.txt` 即可自动装齐全部依赖
-
-# --- 核心引擎必装（复式总账、精算模型、双向拍卖、配置解析） ---
-abcFinance>=0.1.1
-aggregate>=2.1.0
-numpy>=1.26.0
-numpy-financial>=1.1.0
-pymarket>=0.7.6
-PyYAML>=6.0.0
-
-# --- 大模型 12-Agent 自主模拟必装（仅跑 Mock 可不填 Key，但建议一并安装） ---
+# Agora Engine v2.0 依赖清单（Python 3.11+）
+#
+# 【重大升级】v2.0 核心引擎（总账、精算、配方目录、多货币外汇、三层开关、双时间模式、浏览器 JSON 协议）
+# 已全部实现 100% 纯 Python 标准库零依赖运行，可直接嵌入浏览器 Pyodide 或最简 Python 后端，无需 pip install 任何包！
+#
+# --- 仅在接入外部大模型 API（DeepSeek / 通义千问等）时需要以下 2 个轻量包 ---
 openai>=1.30.0
 python-dotenv>=1.0.0
 
-# --- 可选：数据分析与纯代码折线图复盘 ---
-matplotlib>=3.8.0
-pandas>=2.2.0
+# --- 以下均为开发者本地研究 / 交叉核对 / 绘图用的可选依赖（发布版与网页版均无需安装） ---
+# abcFinance>=0.1.1      # 可选：设 AGORA_USE_ABCFINANCE=1 时用于复式账本交叉核对
+# aggregate>=2.1.0       # 可选：传 use_external_aggregate=True 时用于复合精算交叉核对
+# PyYAML>=6.0.0          # 可选：仅当使用 .yaml 格式配方表时需要（.json 零依赖）
+# matplotlib>=3.8.0      # 可选：生成纯代码宏观折线图复盘
+# pandas>=2.2.0          # 可选：数据分析

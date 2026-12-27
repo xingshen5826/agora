@@ -31,6 +31,9 @@ from agora_engine.agents import (
     PolisDecisionClient,
     build_polis_view,
 )
+from agora_engine.agents.llm_client import CORE_SYSTEM_PROMPT, SYSTEM_PROMPT
+from agora_engine.core.features import FeatureFlags
+from agora_engine.core.fx import ExchangeRegime, MultiCurrencyFXDesk
 from agora_engine.agents.world_events import (
     OpportunitySpec,
     WeatherState,
@@ -164,9 +167,21 @@ async def run_llm_simulation(
     preset_path: Path | None = None,
     seed: int = 2026,
     enable_test_disputes: bool = False,  # [AI_TEST_ONLY] 仅用于测试缓解 LLM 和平主义倾向，真人局默认关闭
+    feature_tier: str = "dlc",           # core | advanced | dlc | custom
+    enable_features: list[str] | None = None,
+    fx_regime: str = "mixed",            # mixed | macro_float | pegged | amm_pool
 ) -> dict[str, Any]:
     t0_wall = time.perf_counter()
     rng = random.Random(seed)
+    tier_l = feature_tier.lower()
+    if tier_l == "core":
+        features = FeatureFlags.core_only()
+    elif tier_l == "advanced":
+        features = FeatureFlags.advanced()
+    elif tier_l == "custom":
+        features = FeatureFlags.custom(enable_features or [])
+    else:
+        features = FeatureFlags.full_dlc()
     active_preset = preset_path or PRESET_PATH
     out_dir = output_dir or Path("sim_outputs/llm_12polis_mock" if mock else "sim_outputs/llm_12polis_live")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -209,6 +224,30 @@ async def run_llm_simulation(
     recon_swaps_cnt = 0
     sublicenses_sold_cnt = 0
     exile_restorations_cnt = 0
+    fx_trades_cnt = 0
+    fx_desk: MultiCurrencyFXDesk | None = None
+    fx_init_rates: dict[str, float] = {}
+    if features.is_enabled("multi_currency_fx_engine"):
+        fx_path = Path("presets/currencies_v2_default.json")
+        if fx_path.is_file():
+            fx_desk = MultiCurrencyFXDesk.load_file(fx_path)
+            if fx_regime.lower() in ("macro_float", "pegged", "amm_pool"):
+                fx_desk.set_global_regime(ExchangeRegime(fx_regime.lower()))
+            for ccy in fx_desk.currencies:
+                fx_desk.seed_balance(fx_desk.dealer_id, ccy, 15000.0)
+            role_ccy = {
+                "agriculture": "GRN",
+                "tech": "ARC",
+                "military": "IRN",
+                "trade": "MRC",
+                "finance": "CRN",
+            }
+            for p_id in polis_ids:
+                p_role = ws.profiles[PolisId(p_id)].role
+                home_c = "MRC" if p_id == "fin_mercantile" else role_ccy.get(p_role, "GLD")
+                fx_desk.seed_balance(p_id, home_c, 1500.0)
+                fx_desk.seed_balance(p_id, "GLD", 500.0)
+            fx_init_rates = {c: s.rate_to_base for c, s in fx_desk.currencies.items()}
     futures_opened_cnt = 0
     receipts_issued_cnt = 0
     factoring_deals_cnt = 0
@@ -258,7 +297,10 @@ async def run_llm_simulation(
         fa = faction_of(a)
         return fa is not None and fa == faction_of(b)
 
-    client = MockPolisClient() if mock else PolisDecisionClient(LLMConfig.from_env())
+    client = MockPolisClient() if mock else PolisDecisionClient(
+        LLMConfig.from_env(),
+        system_prompt=(CORE_SYSTEM_PROMPT if tier_l == "core" else SYSTEM_PROMPT),
+    )
 
     all_polis_directory = [
         {
@@ -589,6 +631,7 @@ async def run_llm_simulation(
                 "transit_insurance_8w_premium": std_transit_ins_prem,
                 "escort_4w_fee": std_escort_fee,
                 "tech_advisor_6w_fees": {t: talent_office.quote_fee(t, 6) for t in polis_ids if ws.profiles[PolisId(t)].role == "tech"},
+                "fx_rates_to_gld": ({c: round(s.rate_to_base, 4) for c, s in fx_desk.currencies.items()} if fx_desk else {}),
             }
 
             public_bonds = [
@@ -799,9 +842,9 @@ async def run_llm_simulation(
                             _adjust_trust(ws, pid, bank_id, fin=+0.02)
                             actions_log.append({"week": week, "actor": pid, "target": bank_id, "domain": "finance", "outcome": "executed", "amount": actual_dep, "note": "跨邦存款生息"})
 
-                # 3B-2.5) 黄金质押入金融邦（作为贷款硬通货抵押品）
+                # 3B-2.5) 黄金质押入金融邦（Layer 2 进阶功能）
                 pb = dec.get("pledge_bullion") or {}
-                if isinstance(pb, dict) and pid not in fin_ids:
+                if features.is_action_allowed("pledge_bullion") and isinstance(pb, dict) and pid not in fin_ids:
                     p_bank = pb.get("bank_id")
                     try:
                         p_qty = int(pb.get("qty") or 0)
@@ -813,11 +856,11 @@ async def run_llm_simulation(
                             _adjust_trust(ws, pid, p_bank, fin=+0.03)
                             actions_log.append({"week": week, "actor": pid, "target": p_bank, "domain": "finance", "outcome": "executed", "amount": int(pledged * BULLION_COLLATERAL_VALUE_PER_UNIT), "note": f"质押黄金 {pledged} 盎司"})
 
-                # 3B-2.8) v1.2 可选高级金融与三方协作工具箱（期货、三方仓单质押、三方保理分销、战争债券）
+                # 3B-2.8) 金融与机构工具箱（常设保险属 Layer 1 常开；其余按 FeatureFlags 精准门控）
                 adv = dec.get("advanced_finance") or {}
                 if isinstance(adv, dict):
                     fo = adv.get("futures_order")
-                    if isinstance(fo, dict) and fo.get("side") in ("long", "short"):
+                    if features.is_action_allowed("futures_order") and isinstance(fo, dict) and fo.get("side") in ("long", "short"):
                         f_hub = str(fo.get("hub") or _region_and_hub(pid)[1])
                         if f_hub not in ("trade_east", "trade_west"):
                             f_hub = _region_and_hub(pid)[1]
@@ -831,7 +874,7 @@ async def run_llm_simulation(
                             week_futures_orders.append(FuturesOrder(pid, f_hub, f_asset, str(fo["side"]), f_price, f_qty))
 
                     wrp = adv.get("warehouse_receipt_pledge")
-                    if isinstance(wrp, dict):
+                    if features.is_action_allowed("warehouse_receipt_pledge") and isinstance(wrp, dict):
                         w_hub = str(wrp.get("hub") or _region_and_hub(pid)[1])
                         w_bank = str(wrp.get("bank_id") or "")
                         w_asset = str(wrp.get("asset") or "")
@@ -852,7 +895,7 @@ async def run_llm_simulation(
                                 actions_log.append({"week": week, "actor": pid, "target": f"{w_hub}+{w_bank}", "domain": "triparty", "outcome": "executed", "amount": int(rec_res["collateral_added"]), "note": f"三方仓单质押 {w_asset}x{rec_res['qty']}"})
 
                     tpf = adv.get("triparty_factoring")
-                    if isinstance(tpf, dict):
+                    if features.is_action_allowed("triparty_factoring") and isinstance(tpf, dict):
                         t_tr = str(tpf.get("trader_id") or _region_and_hub(pid)[1])
                         t_bk = str(tpf.get("bank_id") or "")
                         t_as = str(tpf.get("asset") or "")
@@ -872,7 +915,7 @@ async def run_llm_simulation(
                                 actions_log.append({"week": week, "actor": pid, "target": f"{t_tr}+{t_bk}", "domain": "triparty", "outcome": "executed", "amount": deal.advance_paid, "note": f"三方保理分销 {t_as}x{deal.qty} 垫资{deal.advance_paid}"})
 
                     wb = adv.get("war_bond")
-                    if isinstance(wb, dict):
+                    if features.is_action_allowed("war_bond") and isinstance(wb, dict):
                         wb_act = str(wb.get("action") or "none").lower()
                         try:
                             wb_amt = int(wb.get("amount") or 0)
@@ -925,7 +968,7 @@ async def run_llm_simulation(
 
                     # v1.3-B 科技顾问外派局（租借高阶研究员6周）
                     lta = adv.get("lease_tech_advisor")
-                    if isinstance(lta, dict):
+                    if features.is_action_allowed("lease_tech_advisor") and isinstance(lta, dict):
                         src_tech = str(lta.get("from_tech_polis") or "")
                         if src_tech in ws.profiles and ws.profiles[PolisId(src_tech)].role == "tech" and src_tech != pid:
                             lrec = talent_office.lease_advisors(
@@ -937,7 +980,7 @@ async def run_llm_simulation(
 
                     # v1.3-B 农业远期包销契约（6周94折锁价抗大旱）
                     sgo = adv.get("sign_grain_offtake")
-                    if isinstance(sgo, dict):
+                    if features.is_action_allowed("sign_grain_offtake") and isinstance(sgo, dict):
                         src_agr = str(sgo.get("from_agri_polis") or "")
                         try:
                             wk_q = int(sgo.get("weekly_qty") or 12)
@@ -955,7 +998,7 @@ async def run_llm_simulation(
 
                     # v1.4-A 金融邦一键“双向战争风险对冲组合”（防守方财产险 + 进攻方战争债最低兑付信用险）
                     bwh = adv.get("bilateral_war_hedge")
-                    if isinstance(bwh, dict) and pid in fin_ids:
+                    if features.is_action_allowed("bilateral_war_hedge") and isinstance(bwh, dict) and pid in fin_ids:
                         atk_id = str(bwh.get("attacker") or "")
                         def_id = str(bwh.get("defender") or "")
                         ben_id = str(bwh.get("bond_beneficiary") or pid)
@@ -983,7 +1026,7 @@ async def run_llm_simulation(
 
                     # v1.4-A2 单边战争债信用险
                     bci = adv.get("bond_credit_insurance")
-                    if isinstance(bci, dict) and pid not in fin_ids:
+                    if features.is_action_allowed("bond_credit_insurance") and isinstance(bci, dict) and pid not in fin_ids:
                         ins_b = str(bci.get("insurer_id") or "")
                         if ins_b not in fin_ids:
                             ins_b = max(fin_ids, key=lambda f: int(ws.available_cash_of(f)))
@@ -1012,7 +1055,7 @@ async def run_llm_simulation(
 
                     # v1.4-B 战后重建低息贷款换有限次技术再许可权
                     rts = adv.get("reconstruction_tech_swap")
-                    if isinstance(rts, dict):
+                    if features.is_action_allowed("reconstruction_tech_swap") and isinstance(rts, dict):
                         borr_id = str(rts.get("borrower") or "")
                         t_id = str(rts.get("tech_id") or "")
                         try:
@@ -1041,7 +1084,7 @@ async def run_llm_simulation(
 
                     # v1.4-B2 从再许可权持有人处购买第三方技术许可
                     bts = adv.get("buy_tech_sublicense")
-                    if isinstance(bts, dict):
+                    if features.is_action_allowed("buy_tech_sublicense") and isinstance(bts, dict):
                         rid_str = str(bts.get("right_id") or "")
                         try:
                             s_price = int(bts.get("price") or 420)
@@ -1062,7 +1105,7 @@ async def run_llm_simulation(
 
                     # v1.4-C 流亡政府买地复国（动用海外存款/现金，完整继承原债务）
                     rfe = adv.get("restore_from_exile")
-                    if isinstance(rfe, dict) and ws.profiles[PolisId(pid)].sovereignty == SovereigntyStatus.EXILE:
+                    if features.is_action_allowed("restore_from_exile") and isinstance(rfe, dict) and ws.profiles[PolisId(pid)].sovereignty == SovereigntyStatus.EXILE:
                         seller_land = rfe.get("seller_id")
                         try:
                             land_u = float(rfe.get("land_units") or 80.0)
@@ -1092,6 +1135,23 @@ async def run_llm_simulation(
                                     bank_deposits[(dp_p, bk_p)] = new_b
                             exile_restorations_cnt += 1
                             actions_log.append({"week": week, "actor": pid, "target": rest_rec.land_seller_id, "domain": "v14_restoration", "outcome": "executed", "amount": rest_rec.price_paid, "note": f"流亡政府买地复国({rest_rec.land_bought:.0f}土地，继承债务{rest_rec.preserved_debt:.0f})"})
+
+                    # v2.0 多货币外汇兑换（支持 6 种货币，严格分币种复式守恒）
+                    fxc = adv.get("fx_convert")
+                    if fx_desk is not None and features.is_action_allowed("fx_convert") and isinstance(fxc, dict):
+                        s_ccy = str(fxc.get("sell_currency") or "").upper()
+                        b_ccy = str(fxc.get("buy_currency") or "").upper()
+                        try:
+                            fx_amt = float(fxc.get("amount") or 0.0)
+                        except (TypeError, ValueError):
+                            fx_amt = 0.0
+                        if s_ccy in fx_desk.currencies and b_ccy in fx_desk.currencies and fx_amt >= 20.0:
+                            fx_rec = fx_desk.convert(
+                                trader_id=pid, sell_currency=s_ccy, buy_currency=b_ccy, sell_amount=fx_amt, week=week
+                            )
+                            if fx_rec is not None:
+                                fx_trades_cnt += 1
+                                actions_log.append({"week": week, "actor": pid, "target": fx_rec.dealer_id, "domain": "v2_fx", "outcome": "executed", "amount": int(fx_amt), "note": f"换汇 {fx_rec.sell_amount:.0f} {s_ccy}->{fx_rec.buy_amount:.0f} {b_ccy} (@{fx_rec.effective_rate:.4f})"})
 
                 # 3B-3) 系统机遇任务抉择（需付出代价换取发展机会）
                 opp = pending_opps.get(pid)
@@ -1427,9 +1487,10 @@ async def run_llm_simulation(
                     actions_log.append({"week": week, "actor": fc.long_id, "target": fc.short_id, "domain": "futures", "outcome": "executed", "amount": int(fc.strike_price * fc.qty), "note": f"{fc.hub_id} 期货成交 {fc.asset_id}x{fc.qty} @{fc.strike_price}"})
             futures_house.settle_due(week=week, exchange_prices=exchange_prices, tx_prefix=next_tx(f"fset_w{week}"))
             factoring_svc.settle_due(week=week, tx_prefix=next_tx(f"tpset_w{week}"))
-            # 4C) v1.3-B 跨区套利转运商行 + 农业远期包销每周交割 + 分期战争赔款监理 + 到期顾问归还
-            arb_deals = run_cross_hub_arbitrage(ws, bus, exchange_prices=exchange_prices, week=week, tx_prefix=next_tx(f"arb_w{week}"))
-            arbitrage_deals_cnt += len(arb_deals)
+            # 4C) v1.3-B 跨区套利转运商行（Layer 2）+ 农业远期包销 + 分期战争赔款 + 到期顾问归还
+            if features.is_enabled("cross_hub_arbitrage"):
+                arb_deals = run_cross_hub_arbitrage(ws, bus, exchange_prices=exchange_prices, week=week, tx_prefix=next_tx(f"arb_w{week}"))
+                arbitrage_deals_cnt += len(arb_deals)
             off_deliv = offtake_book.settle_weekly(week=week, tx_prefix=next_tx(f"off_w{week}"))
             offtake_deliveries_cnt += len(off_deliv)
             rep_paid, _ = reparation_book.collect_weekly(week=week, tx_prefix=next_tx(f"rep_w{week}"))
@@ -1437,6 +1498,30 @@ async def run_llm_simulation(
             talent_office.return_expired(week=week)
             recon_desk.collect_weekly_repayments(week=week, tx_prefix=next_tx(f"reconrep_w{week}"))
             hedge_desk.expire_old(week=week)
+            # v2.0 每周按宏观基本面/固定储备/AMM池更新 6 种货币实时汇率
+            if fx_desk is not None:
+                fx_macro: dict[str, dict[str, float]] = {}
+                for c_code, c_spec in fx_desk.currencies.items():
+                    if c_code == fx_desk.base_currency:
+                        continue
+                    iss = c_spec.issuer_polis
+                    tb_r = 0.0
+                    if iss in ws.profiles:
+                        pf_i = ws.profiles[PolisId(iss)]
+                        ex_v = float(pf_i.facts.last_week_exports)
+                        im_v = float(pf_i.facts.last_week_imports)
+                        tb_r = (ex_v - im_v) / max(200.0, ex_v + im_v)
+                    dep_r = bank_metrics_map[iss].annual_deposit_rate if iss in bank_metrics_map else (avg_weekly_dep_rate * 52.0)
+                    fx_macro[c_code] = {
+                        "inflation_rate": ann_cpi_infl,
+                        "interest_rate": dep_r,
+                        "trade_balance_ratio": tb_r,
+                    }
+                fx_desk.update_weekly_rates(
+                    macro_inputs=fx_macro,
+                    base_inflation=ann_cpi_infl,
+                    base_interest_rate=avg_weekly_dep_rate * 52.0,
+                )
 
             # 5) 推进时钟 + 周末存款结息/混合税/农业产耗/军费结算
             ws.clock.advance_to(week * SECONDS_PER_WEEK)
@@ -1569,6 +1654,7 @@ async def run_llm_simulation(
     )
     summary = {
         "mode": "mock" if mock else "live_llm",
+        "feature_tier": tier_l,
         "stopped_reason": stopped_reason,
         "completed_weeks": completed_weeks,
         "wall_seconds": round(elapsed, 4),
@@ -1612,6 +1698,17 @@ async def run_llm_simulation(
             master_entries=bus.master_entries,
             end_prices=_avg_world_prices(),
         ),
+        "v2_fx_summary": (
+            {
+                "regime_mode": fx_regime,
+                "fx_trades_count": fx_trades_cnt,
+                "init_rates": fx_init_rates,
+                "final_rates": fx_desk.rate_table(),
+                "fx_conservation": list(fx_desk.verify_fx_conservation()),
+            }
+            if fx_desk is not None
+            else None
+        ),
         "final_sovereign_ratings": sovereign_ratings_map,
         "border_veins_end": [v.to_public_dict() for v in border_veins],
         "final_exchange_prices": exchange_prices,
@@ -1636,7 +1733,28 @@ def main() -> None:
         action="store_true",
         help="[AI_TEST_ONLY] 开启边境矿脉争端测试事件（仅用于测试缓解通用 LLM 和平主义倾向，真人局默认关闭）",
     )
+    parser.add_argument(
+        "--feature-tier",
+        type=str,
+        default="dlc",
+        choices=["core", "advanced", "dlc", "custom"],
+        help="功能分层模式：core（Layer1核心）/ advanced（Layer1+2）/ dlc（全三层，默认）/ custom（自定义混搭）",
+    )
+    parser.add_argument(
+        "--enable-features",
+        type=str,
+        default="",
+        help="custom 模式下逗号分隔的自选功能列表，如 public_war_bonds,multi_currency_fx_engine",
+    )
+    parser.add_argument(
+        "--fx-regime",
+        type=str,
+        default="mixed",
+        choices=["mixed", "macro_float", "pegged", "amm_pool"],
+        help="v2.0 多货币汇率制度：mixed（按配置文件各币种独立）/ macro_float / pegged / amm_pool",
+    )
     args = parser.parse_args()
+    custom_list = [x.strip() for x in args.enable_features.split(",") if x.strip()]
     res = asyncio.run(
         run_llm_simulation(
             weeks=args.weeks,
@@ -1644,6 +1762,9 @@ def main() -> None:
             output_dir=Path(args.out) if args.out else None,
             preset_path=Path(args.preset) if args.preset else None,
             enable_test_disputes=args.enable_test_disputes,
+            feature_tier=args.feature_tier,
+            enable_features=custom_list,
+            fx_regime=args.fx_regime,
         )
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))

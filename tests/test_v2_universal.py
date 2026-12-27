@@ -148,13 +148,22 @@ def test_v2_feature_layers_and_browser_json_export():
     catalog.sync_to_world(ws)
     fx_desk = MultiCurrencyFXDesk.load_file(Path("presets/currencies_v2_default.json"))
 
-    # 1) Layer 1 核心版：始终开启核心功能，关闭进阶与 DLC
+    # 1) Layer 1 核心版：始终开启核心功能（含已下放的常设保险与跨区套利），关闭其余进阶与 DLC
     f_core = FeatureFlags.load_file(Path("presets/features_core.json"))
     assert f_core.is_enabled("unified_double_entry_ledger") is True
-    assert f_core.is_enabled("standing_war_and_transit_insurance") is False
+    assert f_core.is_enabled("standing_war_and_transit_insurance") is True
+    assert f_core.is_enabled("cross_hub_arbitrage") is True
+    assert f_core.is_enabled("public_war_bonds") is False
     assert f_core.is_enabled("multi_currency_fx_engine") is False
     assert validate_browser_action({"polis_id": "agr_north", "action": "market_orders"}, f_core)[0] is True
     assert validate_browser_action({"polis_id": "fin_crown", "action": "bilateral_war_hedge"}, f_core)[0] is False
+
+    # 1B) Custom 自定义混搭模式：Layer 1 常开 + 只单独挑出 Layer 3 的多货币外汇与双向对冲
+    f_custom = FeatureFlags.custom(["multi_currency_fx_engine", "bilateral_war_hedge_bundle"])
+    assert f_custom.is_enabled("standing_war_and_transit_insurance") is True  # Layer 1 始终开
+    assert f_custom.is_enabled("multi_currency_fx_engine") is True            # 自选开启
+    assert f_custom.is_enabled("bilateral_war_hedge_bundle") is True          # 自选开启
+    assert f_custom.is_enabled("ccp_futures_and_market_maker") is False       # 未勾选保持关闭
 
     # 核心版导出 JSON：自动隐藏 fx 与 luxury/city_special
     b_core = export_browser_bundle(ws=ws, features=f_core, catalog=catalog, fx_desk=fx_desk)
@@ -180,4 +189,91 @@ def test_v2_feature_layers_and_browser_json_export():
     reloaded = json.loads(out_file.read_text(encoding="utf-8"))
     assert reloaded["protocol"] == "agora-browser-json"
     assert len(reloaded["world_state"]["polises"]) == 12
+
+
+def test_v2_zero_dep_bidirectional_and_dual_time():
+    from agora_engine.adapters.actuarial import price_compound_with_aggregate
+    from agora_engine.core.browser_json import AgoraEmbeddedSession
+    from agora_engine.core.features import FeatureFlags
+    from agora_engine.core.time_adapter import DualTimeController, TimeMode
+
+    # 1) 验证纯 Python 零外部依赖复合泊松精算（不依赖 aggregate 库）
+    comp = price_compound_with_aggregate(
+        expected_claims=2.0, losses=[0.0, 100.0, 500.0], probabilities=[0.7, 0.2, 0.1], use_external_aggregate=False
+    )
+    assert abs(comp["expected_total_loss"] - 140.0) < 1e-4
+    assert comp["tvar_95"] >= comp["var_95"] > 0
+
+    # 2) 验证回合制“全员点击下一周” + 双向实时 JSON 同步（Inbound + Outbound）
+    cfg = WorldConfig.load_json(Path("presets/world_12_balanced_v2.json"))
+    ws = build_world_from_config(cfg)
+    bus = SettlementBus(ws)
+    catalog = ProductCatalog.load_file(Path("presets/catalog_v2_default.json"))
+    fx_desk = MultiCurrencyFXDesk.load_file(Path("presets/currencies_v2_default.json"))
+    for ccy in fx_desk.currencies:
+        fx_desk.seed_balance(fx_desk.dealer_id, ccy, 5000.0)
+    fx_desk.seed_balance("agr_north", "GRN", 1000.0)
+
+    session = AgoraEmbeddedSession(
+        ws=ws,
+        bus=bus,
+        features=FeatureFlags.full_dlc(),
+        catalog=catalog,
+        fx_desk=fx_desk,
+        time_mode="turn_based",
+        human_players=["agr_north", "tech_forge"],
+    )
+
+    # 外部游戏 -> Agora 实时注入城市产出（给 tech_forge 注入原料以制造蒸汽机）
+    ing = session.ingest_external_state(
+        {
+            "polises": {
+                "tech_forge": {
+                    "inventory_deltas": {"infra_t4": 4.0, "fuel": 6.0},
+                    "reason": "外部城建模块同步本周矿厂产出",
+                }
+            }
+        }
+    )
+    assert ing["ok"] is True
+
+    # 玩家提交 JSON 动作（回合制下先入队，不抢跑）
+    q1 = session.submit_action(
+        {"polis_id": "tech_forge", "action": "produce_recipe", "params": {"asset_id": "steam_engine", "batches": 2}}
+    )
+    q2 = session.submit_action(
+        {"polis_id": "agr_north", "action": "fx_convert", "params": {"sell_currency": "GRN", "buy_currency": "GLD", "amount": 200.0}}
+    )
+    assert q1["ok"] and q1["status"] == "queued_for_next_turn"
+    assert q2["ok"] and q2["status"] == "queued_for_next_turn"
+
+    # 只有 agr_north 点击“下一周” -> 等待 tech_forge，不推进
+    r1 = session.mark_player_ready("agr_north")
+    assert r1["ready_status"]["all_ready"] is False
+    assert r1["ready_status"]["waiting_for_players"] == ["tech_forge"]
+    assert r1["step_report"] is None
+
+    # tech_forge 也点击“下一周” -> 自动触发确定性整周结算并推进到第 1 周
+    r2 = session.mark_player_ready("tech_forge")
+    assert r2["ready_status"]["all_ready"] is True
+    assert r2["step_report"]["advanced"] is True
+    assert r2["step_report"]["current_week"] == 1
+    assert r2["step_report"]["actions_settled"] == 2
+    assert r2["step_report"]["conservation"][0] is True
+    assert ws.available_asset_of(PolisId("tech_forge"), "steam_engine") == 2.0
+
+    # 拉取增量事件流 + 导出纯 JSON 快照
+    events = session.pop_events()
+    assert any(e["type"] == "turn_advanced" for e in events)
+    snap = session.export_snapshot()
+    assert snap["time_status"]["current_week"] == 1
+    assert snap["time_status"]["time_mode"] == "turn_based"
+
+    # 3) 验证双时间模式时长量化与连续模式 pro_rata 积分
+    assert session.time_ctrl.quantize_duration_seconds(0.4) == 600.0  # 回合制向上取整为 1 整周
+    cont_ctrl = DualTimeController(ws.clock, mode=TimeMode.CONTINUOUS)
+    assert cont_ctrl.quantize_duration_seconds(0.5) == 300.0
+    step_c = cont_ctrl.advance_continuous(300.0)
+    assert abs(step_c.pro_rata_weeks - 0.5) < 1e-6
+
 
