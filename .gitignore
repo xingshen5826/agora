@@ -19,3 +19,13 @@ agora_session_log.json
 *.zip
 .DS_Store
 Thumbs.db
+
+# Local dev / scratch scripts & internal draft notes (stay local, never pushed)
+play.py
+run_first_sim.py
+run_second_sim.py
+run_calibrated_sim.py
+run_12polis_conflict_sim.py
+verify_*.py
+第一版实现现状报告.md
+城邦政治经济沙盒_模型复用与游戏适配验证规范.md
