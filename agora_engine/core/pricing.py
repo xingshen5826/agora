@@ -311,3 +311,84 @@ def compute_land_restoration_price(
     """流亡政府买地复国公允地价（基于当前粮价与卖家土地宽裕度）。"""
     unit_price = max(6.0, avg_grain_price * 0.65) * (1.25 - 0.50 * max(0.0, min(0.8, seller_land_surplus_ratio)))
     return max(300, int(round(land_units * unit_price)))
+
+
+def compute_cds_spread(
+    *,
+    implied_pd: float,
+    recovery_rate: float = 0.30,
+    loading_factor: float = 0.25,
+) -> dict[str, float]:
+    """信用违约互换（CDS）精算利差公式：Spread_ann = PD * (1 - R) * (1 + theta)。
+
+    返回年化利差与周度保费率（供裸买 CDS 与对冲 CDS 统一报价）。
+    """
+    pd = max(0.01, min(0.85, float(implied_pd)))
+    rec = max(0.0, min(0.85, float(recovery_rate)))
+    ann_spread = pd * (1.0 - rec) * (1.0 + max(0.0, loading_factor))
+    ann_spread = max(0.012, min(0.65, ann_spread))
+    return {
+        "annual_spread": round(ann_spread, 4),
+        "weekly_spread": round(ann_spread / 52.0, 6),
+    }
+
+
+def compute_cds_mtm_value(
+    *,
+    notional: float,
+    locked_weekly_spread: float,
+    current_weekly_spread: float,
+    remaining_weeks: int,
+    weekly_discount_rate: float = 0.001,
+) -> float:
+    """CDS 二级市场公允估值（Mark-to-Market）：剩余期利差现值差 + 违约风险溢价。
+
+    当参考城邦信用恶化（current_weekly_spread > locked_weekly_spread），
+    早期低价锁定保费的 CDS 合约市价暴涨，持有人可在二级市场高价转手获利。
+    """
+    rem = max(0, int(remaining_weeks))
+    if rem == 0 or notional <= 0:
+        return 0.0
+    diff = current_weekly_spread - locked_weekly_spread
+    annuity = sum(1.0 / ((1.0 + max(0.0, weekly_discount_rate)) ** t) for t in range(1, rem + 1))
+    # 计入剩余期风险加速因子（反映信用利差跳升的即时资本利得）
+    mtm = notional * diff * annuity * 2.2
+    return round(mtm, 2)
+
+
+def _norm_cdf(x: float) -> float:
+    """标准正态累积分布函数（纯 Python math.erf 实现，零第三方依赖）。"""
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def compute_european_option_premium(
+    *,
+    option_type: str,
+    spot_price: float,
+    strike_price: float,
+    term_weeks: int = 8,
+    annual_risk_free_rate: float = 0.04,
+    annual_volatility: float = 0.30,
+    loading_factor: float = 0.08,
+) -> float:
+    """Black-Scholes 欧式大宗商品期权单份权利金精算（Call 涨价封顶权 / Put 跌价托底险）。"""
+    opt = option_type.lower().strip()
+    if opt not in ("call", "put"):
+        raise ValueError(f"option_type 必须为 'call' 或 'put'，收到: {option_type}")
+    s = max(0.01, float(spot_price))
+    k = max(0.01, float(strike_price))
+    t = max(1.0 / 52.0, float(term_weeks) / 52.0)
+    r = max(0.0, float(annual_risk_free_rate))
+    sigma = max(0.05, min(2.0, float(annual_volatility)))
+
+    sqrt_t = math.sqrt(t)
+    d1 = (math.log(s / k) + (r + 0.5 * sigma * sigma) * t) / (sigma * sqrt_t)
+    d2 = d1 - sigma * sqrt_t
+    disc = math.exp(-r * t)
+
+    if opt == "call":
+        fair = s * _norm_cdf(d1) - k * disc * _norm_cdf(d2)
+    else:
+        fair = k * disc * _norm_cdf(-d2) - s * _norm_cdf(-d1)
+
+    return round(max(0.10, fair * (1.0 + max(0.0, loading_factor))), 4)

@@ -166,6 +166,7 @@ class AgoraEmbeddedSession:
         time_mode: str = "turn_based",
         human_players: list[str] | None = None,
     ) -> None:
+        from .comms import DiplomaticCommsHub
         from .time_adapter import DualTimeController, TimeMode
 
         self.ws = ws
@@ -175,6 +176,7 @@ class AgoraEmbeddedSession:
         self.fx_desk = fx_desk
         if self.catalog is not None:
             self.catalog.sync_to_world(self.ws)
+        self.comms_hub = DiplomaticCommsHub([str(p) for p in self.ws.profiles.keys()])
         self.time_ctrl = DualTimeController(
             ws.clock,
             mode=TimeMode(time_mode),
@@ -291,6 +293,45 @@ class AgoraEmbeddedSession:
             self.event_buffer.append(ev)
             return {"ok": True, "result": ev}
 
+        if action == "send_message":
+            ch = str(params.get("channel") or "private").lower()
+            text = str(params.get("message") or "").strip()
+            intent = str(params.get("intent") or "neutral")
+            wk = self.time_ctrl.current_week
+            msg_obj = None
+            if ch == "public":
+                msg_obj = self.comms_hub.post_public(week=wk, sender_id=polis_id, content=text, intent=intent)
+            elif ch == "group":
+                gid = str(params.get("group_id") or "").strip()
+                if not gid or gid not in self.comms_hub.groups:
+                    grp = self.comms_hub.create_group(
+                        week=wk,
+                        creator_id=polis_id,
+                        name=str(params.get("group_name") or "多边群聊"),
+                        members=[str(x) for x in (params.get("members") or [])],
+                    )
+                    gid = grp.group_id if grp else ""
+                if gid:
+                    msg_obj = self.comms_hub.post_group(week=wk, sender_id=polis_id, group_id=gid, content=text, intent=intent)
+            elif ch == "faction":
+                msg_obj = self.comms_hub.post_faction(
+                    week=wk,
+                    sender_id=polis_id,
+                    faction_name=str(params.get("faction_name") or ""),
+                    faction_members=[str(x) for x in (params.get("faction_members") or [])],
+                    content=text,
+                    intent=intent,
+                )
+            else:
+                msg_obj = self.comms_hub.post_private(
+                    week=wk, sender_id=polis_id, to_id=str(params.get("to") or ""), content=text, intent=intent
+                )
+            if msg_obj is None:
+                return {"ok": False, "reason": "message_rejected"}
+            ev = {"type": "comms_message", **msg_obj.to_dict()}
+            self.event_buffer.append(ev)
+            return {"ok": True, "result": ev}
+
         ev = {"type": "action_acknowledged", "polis_id": polis_id, "action": action, "params": params}
         self.event_buffer.append(ev)
         return {"ok": True, "result": ev}
@@ -343,4 +384,9 @@ class AgoraEmbeddedSession:
         )
         bundle["time_status"] = self.time_ctrl.status_dict()
         bundle["queued_actions_count"] = len(self.queued_actions)
+        bundle["comms_stats"] = self.comms_hub.summary_stats()
         return bundle
+
+    def export_comms_for(self, polis_id: str, *, faction_name: str | None = None, limit_each: int = 10) -> dict[str, Any]:
+        """按严格权限过滤导出指定玩家可见的世界公聊、阵营群、私密小群与私聊消息。"""
+        return self.comms_hub.view_for(polis_id, faction_name=faction_name, limit_each=limit_each)

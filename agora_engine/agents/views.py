@@ -70,6 +70,7 @@ def build_polis_view(
     active_bilateral_hedges: list[dict[str, Any]] | None = None,
     available_sublicenses: list[dict[str, Any]] | None = None,
     exile_restoration_quote: dict[str, Any] | None = None,
+    comms_channels: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     pid = PolisId(polis_id)
     prof = ws.profiles[pid]
@@ -178,6 +179,8 @@ def build_polis_view(
     }
     if diplomacy_4d:
         res["diplomacy_4d"] = diplomacy_4d
-    if diplomacy_inbox:
+    if comms_channels:
+        res["comms_channels"] = comms_channels
+    elif diplomacy_inbox:
         res["diplomacy_inbox"] = diplomacy_inbox[-6:]
     return res

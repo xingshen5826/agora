@@ -19,6 +19,7 @@ import asyncio
 import csv
 import json
 from pathlib import Path
+import pickle
 import random
 import shutil
 import time
@@ -31,9 +32,10 @@ from agora_engine.agents import (
     PolisDecisionClient,
     build_polis_view,
 )
-from agora_engine.agents.llm_client import CORE_SYSTEM_PROMPT, SYSTEM_PROMPT
+from agora_engine.agents.llm_client import CORE_SYSTEM_PROMPT, LEGACY_AMBITION_DIRECTIVE, SYSTEM_PROMPT
 from agora_engine.core.features import FeatureFlags
 from agora_engine.core.fx import ExchangeRegime, MultiCurrencyFXDesk
+from agora_engine.sdk.novel_studio import export_novel_dossier
 from agora_engine.agents.world_events import (
     OpportunitySpec,
     WeatherState,
@@ -48,6 +50,7 @@ from agora_engine.core.bus import (
     ProduceOrConsumeEffect,
     SystemCashEffect,
 )
+from agora_engine.core.comms import DiplomaticCommsHub
 from agora_engine.core.config import WorldConfig, build_world_from_config
 from agora_engine.core.diplomacy import MultilateralDiplomacyLedger
 from agora_engine.core.fiscal import collect_weekly_domestic_tax
@@ -72,6 +75,11 @@ from agora_engine.core.world_map import InTransitMovement, RouteEdge
 from agora_engine.domains.agriculture import (
     run_weekly_agriculture_cycle,
     verify_talent_exclusivity,
+)
+from agora_engine.domains.cds_and_forwards import (
+    EuropeanOptionDesk,
+    LongTermForwardBook,
+    SovereignCDSDesk,
 )
 from agora_engine.domains.commodities import (
     BULLION_COLLATERAL_VALUE_PER_UNIT,
@@ -170,6 +178,10 @@ async def run_llm_simulation(
     feature_tier: str = "dlc",           # core | advanced | dlc | custom
     enable_features: list[str] | None = None,
     fx_regime: str = "mixed",            # mixed | macro_float | pegged | amm_pool
+    legacy_ambition: bool = False,       # 开启“青史留名”执政志向指令（不提小说二字，激发战略创造力）
+    export_novel: bool = False,          # 跑完后自动调用 V2 Novel Studio 导出史实档案
+    resume_from: Path | None = None,     # 从已有模拟目录的 checkpoint.pkl 无缝续跑
+    extra_weeks: int = 52,               # 续跑模式下追加的周数（默认追加 52 周 = 1 游戏年）
 ) -> dict[str, Any]:
     t0_wall = time.perf_counter()
     rng = random.Random(seed)
@@ -215,9 +227,20 @@ async def run_llm_simulation(
     offtake_book = OfftakeContractBook(ws, bus)
     reparation_book = ReparationInstallmentBook(ws, bus)
     diplomacy_ledger = MultilateralDiplomacyLedger(polis_ids)
+    comms_hub = DiplomaticCommsHub(polis_ids)
     hedge_desk = BilateralWarHedgeDesk(ws, bus, diplomacy=diplomacy_ledger)
     recon_desk = ReconstructionTechDesk(ws, bus, diplomacy=diplomacy_ledger)
     restoration_office = ExileRestorationOffice(ws, bus, diplomacy=diplomacy_ledger)
+    long_fwd_book = LongTermForwardBook(ws, bus, diplomacy=diplomacy_ledger)
+    cds_desk = SovereignCDSDesk(ws, bus, diplomacy=diplomacy_ledger)
+    option_desk = EuropeanOptionDesk(ws, bus)
+    long_fwds_signed_cnt = 0
+    long_fwds_settled_cnt = 0
+    cds_opened_cnt = 0
+    cds_transferred_cnt = 0
+    sovereign_defaults_cnt = 0
+    options_opened_cnt = 0
+    options_exercised_cnt = 0
     bilateral_hedges_cnt = 0
     bond_credit_ins_cnt = 0
     hedge_claims_paid = 0
@@ -297,9 +320,12 @@ async def run_llm_simulation(
         fa = faction_of(a)
         return fa is not None and fa == faction_of(b)
 
+    active_sys_prompt = CORE_SYSTEM_PROMPT if tier_l == "core" else SYSTEM_PROMPT
+    if legacy_ambition:
+        active_sys_prompt = active_sys_prompt + LEGACY_AMBITION_DIRECTIVE
     client = MockPolisClient() if mock else PolisDecisionClient(
         LLMConfig.from_env(),
-        system_prompt=(CORE_SYSTEM_PROMPT if tier_l == "core" else SYSTEM_PROMPT),
+        system_prompt=active_sys_prompt,
     )
 
     all_polis_directory = [
@@ -334,6 +360,100 @@ async def run_llm_simulation(
     last_war_week: dict[str, int] = {p: -10 for p in polis_ids}
     stopped_reason = f"completed_{weeks}_weeks"
     completed_weeks = 0
+    start_week = 1
+    end_week = weeks
+    pending_shipments_meta: list[dict[str, Any]] = []
+
+    if resume_from is not None:
+        ckpt_path = Path(resume_from) / "checkpoint.pkl"
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"未找到可续跑存档文件: {ckpt_path}（请先运行一次新局生成 checkpoint.pkl）")
+        with ckpt_path.open("rb") as f_ck:
+            st = pickle.load(f_ck)
+        ws = st["ws"]
+        bus = st["bus"]
+        finance_dom = st["finance_dom"]
+        tech_eng = st["tech_eng"]
+        exchange_svc = st["exchange_svc"]
+        military_svc = st["military_svc"]
+        border_veins = st["border_veins"]
+        bullion_pledged = st["bullion_pledged"]
+        receipt_collateral = st["receipt_collateral"]
+        futures_house = st["futures_house"]
+        factoring_svc = st["factoring_svc"]
+        talent_office = st["talent_office"]
+        offtake_book = st["offtake_book"]
+        reparation_book = st["reparation_book"]
+        diplomacy_ledger = st["diplomacy_ledger"]
+        comms_hub = st["comms_hub"]
+        hedge_desk = st["hedge_desk"]
+        recon_desk = st["recon_desk"]
+        restoration_office = st["restoration_office"]
+        long_fwd_book = st["long_fwd_book"]
+        cds_desk = st["cds_desk"]
+        option_desk = st["option_desk"]
+        fx_desk = st["fx_desk"]
+        fx_init_rates = st["fx_init_rates"]
+        bank_deposits = st["bank_deposits"]
+        factions_state = st["factions_state"]
+        exiled_log = st["exiled_log"]
+        last_region_price = st["last_region_price"]
+        exchange_prices = st["exchange_prices"]
+        base_cpi_prices = st["base_cpi_prices"]
+        current_weather = st["current_weather"]
+        weather_log = st["weather_log"]
+        pending_opps = st["pending_opps"]
+        opp_accepted_count = st["opp_accepted_count"]
+        in_transit_by_dest = st["in_transit_by_dest"]
+        active_escorts = st["active_escorts"]
+        diplomacy_inbox = st["diplomacy_inbox"]
+        diplomacy_log = st["diplomacy_log"]
+        actions_log = st["actions_log"]
+        weekly_rows = st["weekly_rows"]
+        war_log = st["war_log"]
+        standing_war_ins = st["standing_war_ins"]
+        standing_transit_ins = st["standing_transit_ins"]
+        hub_recent_vol = st["hub_recent_vol"]
+        sovereign_ratings_map = st["sovereign_ratings_map"]
+        happiness_map = st["happiness_map"]
+        last_war_week = st["last_war_week"]
+        tx_seq = st["tx_seq"]
+        mov_seq = st["mov_seq"]
+        war_seq = st["war_seq"]
+        futures_opened_cnt = st["futures_opened_cnt"]
+        receipts_issued_cnt = st["receipts_issued_cnt"]
+        factoring_deals_cnt = st["factoring_deals_cnt"]
+        war_bonds_issued_cnt = st["war_bonds_issued_cnt"]
+        talent_leases_cnt = st["talent_leases_cnt"]
+        offtakes_signed_cnt = st["offtakes_signed_cnt"]
+        offtake_deliveries_cnt = st["offtake_deliveries_cnt"]
+        arbitrage_deals_cnt = st["arbitrage_deals_cnt"]
+        reparation_installments_paid = st["reparation_installments_paid"]
+        insurance_policies_cnt = st["insurance_policies_cnt"]
+        insurance_claims_paid = st["insurance_claims_paid"]
+        bilateral_hedges_cnt = st["bilateral_hedges_cnt"]
+        bond_credit_ins_cnt = st["bond_credit_ins_cnt"]
+        hedge_claims_paid = st["hedge_claims_paid"]
+        recon_swaps_cnt = st["recon_swaps_cnt"]
+        sublicenses_sold_cnt = st["sublicenses_sold_cnt"]
+        exile_restorations_cnt = st["exile_restorations_cnt"]
+        fx_trades_cnt = st["fx_trades_cnt"]
+        long_fwds_signed_cnt = st["long_fwds_signed_cnt"]
+        long_fwds_settled_cnt = st["long_fwds_settled_cnt"]
+        cds_opened_cnt = st["cds_opened_cnt"]
+        cds_transferred_cnt = st["cds_transferred_cnt"]
+        sovereign_defaults_cnt = st["sovereign_defaults_cnt"]
+        options_opened_cnt = st["options_opened_cnt"]
+        options_exercised_cnt = st["options_exercised_cnt"]
+        pending_shipments_meta = st["pending_shipments_meta"]
+        rng.setstate(st["rng_state"])
+        completed_weeks = int(st["completed_weeks"])
+        start_week = completed_weeks + 1
+        end_week = completed_weeks + max(1, int(extra_weeks))
+        stopped_reason = f"completed_{end_week}_weeks"
+        old_dec = Path(resume_from) / "llm_decisions.jsonl"
+        if old_dec.is_file() and old_dec.resolve() != decisions_jsonl_path.resolve():
+            shutil.copy2(old_dec, decisions_jsonl_path)
 
     def next_tx(tag: str) -> str:
         nonlocal tx_seq
@@ -486,6 +606,7 @@ async def run_llm_simulation(
                     ]
                 )
 
+        pending_shipments_meta.append({"mov": mov, "dest": receiver, "asset_id": asset_id, "delivered": delivered, "arrival": arrival})
         ws.clock.schedule(arrival, f"deliver:{mov.movement_id}", _on_arrive)
 
     def schedule_loan_due(loan) -> None:
@@ -498,10 +619,25 @@ async def run_llm_simulation(
 
         ws.clock.schedule(float(loan.due_at), f"loan_due:{loan.loan_id}", _on_due)
 
-    weekly_rows.extend(snapshot(0))
+    if resume_from is not None:
+        # 恢复未到期在途物流与未到期贷款回调
+        for pm in list(pending_shipments_meta):
+            if not pm["mov"].completed:
+                def _re_arrive(m_obj=pm["mov"], dest=pm["dest"], a_id=pm["asset_id"], d_qty=pm["delivered"]) -> None:
+                    m_obj.completed = True
+                    if a_id == "grain":
+                        in_transit_by_dest[dest] = max(0.0, in_transit_by_dest[dest] - d_qty)
+                    if d_qty > 0:
+                        bus.apply_effects([ProduceOrConsumeEffect(tx_id=next_tx(f"sin_{m_obj.movement_id}"), polis_id=PolisId(dest), asset_id=AssetId(a_id), delta=float(d_qty), reason=f"在途{a_id}抵达 {dest}")])
+                ws.clock.schedule(float(pm["arrival"]), f"deliver:{pm['mov'].movement_id}", _re_arrive)
+        for ln_obj in finance_dom.loans.values():
+            if ln_obj.status == "active" and float(ln_obj.due_at) > ws.clock.now:
+                schedule_loan_due(ln_obj)
+    else:
+        weekly_rows.extend(snapshot(0))
 
     with decisions_jsonl_path.open("a", encoding="utf-8") as dec_file:
-        for week in range(1, weeks + 1):
+        for week in range(start_week, end_week + 1):
             if client.budget_exceeded():
                 stopped_reason = f"budget_cap_reached_week_{week}"
                 break
@@ -721,6 +857,7 @@ async def run_llm_simulation(
                         if ws.profiles[PolisId(pid)].sovereignty == SovereigntyStatus.EXILE
                         else None
                     ),
+                    comms_channels=comms_hub.view_for(pid, faction_name=faction_of(pid), limit_each=4),
                 )
 
             # 2) 并发获取 12 个城邦代理的 JSON 决策
@@ -741,19 +878,53 @@ async def run_llm_simulation(
                 if not isinstance(dec, dict):
                     continue
 
-                # 3A) 外交电报投递
+                # 3A) 四频道外交通信投递（世界公聊 / 阵营群 / 自由拉群 / 1v1 私聊）
                 for msg in (dec.get("diplomacy") or [])[:2]:
-                    if isinstance(msg, dict) and msg.get("to") in next_inbox and msg.get("to") != pid:
-                        to_pid = str(msg["to"])
-                        intent = str(msg.get("intent", "neutral"))
-                        text = str(msg.get("message", ""))[:120]
-                        entry = {"week": week, "from": pid, "to": to_pid, "intent": intent, "message": text}
-                        next_inbox[to_pid].append(entry)
-                        diplomacy_log.append(entry)
-                        if intent == "ally":
-                            _adjust_trust(ws, pid, to_pid, mil=+0.02, trade=+0.02)
-                        elif intent == "warn":
-                            _adjust_trust(ws, pid, to_pid, mil=-0.05)
+                    if not isinstance(msg, dict):
+                        continue
+                    ch_kind = str(msg.get("channel") or "private").lower()
+                    intent = str(msg.get("intent") or "neutral")[:16]
+                    text = str(msg.get("message") or "").strip()[:120]
+                    if not text:
+                        continue
+                    if ch_kind == "public":
+                        comms_hub.post_public(week=week, sender_id=pid, content=text, intent=intent)
+                    elif ch_kind == "faction":
+                        fn_cur = faction_of(pid)
+                        if fn_cur:
+                            comms_hub.post_faction(
+                                week=week,
+                                sender_id=pid,
+                                faction_name=fn_cur,
+                                faction_members=factions_state.get(fn_cur, []),
+                                content=text,
+                                intent=intent,
+                            )
+                    elif ch_kind == "group":
+                        gid_req = str(msg.get("group_id") or "").strip()
+                        if not gid_req or gid_req not in comms_hub.groups:
+                            raw_mems = msg.get("members") or []
+                            mems_list = [str(x) for x in raw_mems if isinstance(x, str)]
+                            grp = comms_hub.create_group(
+                                week=week,
+                                creator_id=pid,
+                                name=str(msg.get("group_name") or "多边密室"),
+                                members=mems_list,
+                            )
+                            if grp:
+                                gid_req = grp.group_id
+                        if gid_req:
+                            comms_hub.post_group(week=week, sender_id=pid, group_id=gid_req, content=text, intent=intent)
+                    else:
+                        to_pid = str(msg.get("to") or "")
+                        if to_pid in next_inbox and to_pid != pid:
+                            comms_hub.post_private(week=week, sender_id=pid, to_id=to_pid, content=text, intent=intent)
+                            entry = {"week": week, "from": pid, "to": to_pid, "intent": intent, "message": text}
+                            next_inbox[to_pid].append(entry)
+                            if intent == "ally":
+                                _adjust_trust(ws, pid, to_pid, mil=+0.02, trade=+0.02)
+                            elif intent == "warn":
+                                _adjust_trust(ws, pid, to_pid, mil=-0.05)
 
                 # 3A-2) 自由组建/加入/退出阵营（每个阵营严格上限 4 个城邦，防止单极抱团）
                 MAX_FACTION_MEMBERS = 4
@@ -1153,6 +1324,107 @@ async def run_llm_simulation(
                                 fx_trades_cnt += 1
                                 actions_log.append({"week": week, "actor": pid, "target": fx_rec.dealer_id, "domain": "v2_fx", "outcome": "executed", "amount": int(fx_amt), "note": f"换汇 {fx_rec.sell_amount:.0f} {s_ccy}->{fx_rec.buy_amount:.0f} {b_ccy} (@{fx_rec.effective_rate:.4f})"})
 
+                    # v2.1 长期远期协议（Forwards）
+                    slf = adv.get("sign_long_forward")
+                    if features.is_action_allowed("sign_long_forward") and isinstance(slf, dict):
+                        f_seller = str(slf.get("seller") or pid)
+                        f_buyer = str(slf.get("buyer") or "")
+                        f_asset = str(slf.get("asset") or "grain")
+                        try:
+                            f_qty = int(slf.get("qty") or 0)
+                            f_px = float(slf.get("price") or 0.0)
+                            f_term = int(slf.get("term_weeks") or 16)
+                        except (TypeError, ValueError):
+                            f_qty, f_px, f_term = 0, 0.0, 16
+                        if f_seller in ws.profiles and f_buyer in ws.profiles and f_seller != f_buyer and f_qty > 0 and f_px > 0:
+                            fc = long_fwd_book.sign_forward(
+                                seller_id=f_seller, buyer_id=f_buyer, asset_id=f_asset, qty=f_qty, locked_price=f_px, week=week, term_weeks=f_term
+                            )
+                            if fc:
+                                long_fwds_signed_cnt += 1
+                                actions_log.append({"week": week, "actor": pid, "target": f_buyer if pid == f_seller else f_seller, "domain": "v21_forward", "outcome": "executed", "amount": int(f_qty * f_px), "note": f"签署{f_term}周远期 {fc.forward_id} ({f_asset}x{f_qty}@{f_px})"})
+
+                    # v2.1 信用违约互换（裸买 CDS）
+                    bcds = adv.get("buy_cds")
+                    if features.is_action_allowed("buy_cds") and isinstance(bcds, dict):
+                        c_bank = str(bcds.get("seller_bank") or "")
+                        if c_bank not in fin_ids:
+                            c_bank = max(fin_ids, key=lambda f: int(ws.available_cash_of(f)))
+                        c_ref = str(bcds.get("reference_entity") or "")
+                        try:
+                            c_not = int(bcds.get("notional") or 0)
+                            c_term = int(bcds.get("term_weeks") or 12)
+                        except (TypeError, ValueError):
+                            c_not, c_term = 0, 12
+                        if c_ref in ws.profiles and c_not >= 200 and pid != c_bank:
+                            sr_ref = sovereign_ratings_obj.get(c_ref)
+                            pd_ref = sr_ref.implied_pd if sr_ref else 0.12
+                            crec = cds_desk.buy_cds(
+                                buyer_id=pid, seller_id=c_bank, reference_entity=c_ref, notional=c_not,
+                                reference_implied_pd=pd_ref, week=week, term_weeks=c_term, tx_prefix=next_tx(f"cds_{pid}_w{week}")
+                            )
+                            if crec:
+                                cds_opened_cnt += 1
+                                actions_log.append({"week": week, "actor": pid, "target": c_bank, "domain": "v21_cds", "outcome": "executed", "amount": c_not, "note": f"买入CDS {crec.cds_id} 挂钩{c_ref} (年化{crec.locked_annual_spread*100:.1f}%)"})
+
+                    # v2.1 CDS 二级市场转让
+                    xcds = adv.get("transfer_cds")
+                    if features.is_action_allowed("transfer_cds") and isinstance(xcds, dict):
+                        x_id = str(xcds.get("cds_id") or "")
+                        x_new = str(xcds.get("new_buyer") or "")
+                        if x_id and x_new in ws.profiles:
+                            c_match = next((x for x in cds_desk.contracts if x.cds_id == x_id and x.buyer_id == pid and x.status == "active"), None)
+                            if c_match:
+                                sr_ref = sovereign_ratings_obj.get(c_match.reference_entity)
+                                pd_ref = sr_ref.implied_pd if sr_ref else 0.15
+                                xres = cds_desk.transfer_cds(
+                                    cds_id=x_id, new_buyer_id=x_new, current_reference_pd=pd_ref, week=week, tx_prefix=next_tx(f"cdsxf_{pid}_w{week}")
+                                )
+                                if xres:
+                                    cds_transferred_cnt += 1
+                                    actions_log.append({"week": week, "actor": pid, "target": x_new, "domain": "v21_cds", "outcome": "executed", "amount": int(xres["price"]), "note": f"二级市场转手CDS {x_id} 售价{xres['price']}"})
+
+                    # v2.1 主权主动违约（削债重组并触发全图挂钩 CDS 赔付）
+                    dsd = adv.get("declare_sovereign_default")
+                    if features.is_action_allowed("declare_sovereign_default") and isinstance(dsd, dict):
+                        dt_cur, _ = active_debt_of(pid)
+                        if dt_cur >= 500:
+                            try:
+                                rec_r = float(dsd.get("recovery_ratio") or 0.30)
+                            except (TypeError, ValueError):
+                                rec_r = 0.30
+                            dev = cds_desk.declare_sovereign_default(
+                                defaulter_id=pid, week=week, recovery_ratio=rec_r, tx_prefix=next_tx(f"sovdef_{pid}_w{week}")
+                            )
+                            sovereign_defaults_cnt += 1
+                            sovereign_ratings_map[pid] = "D"
+                            actions_log.append({"week": week, "actor": pid, "target": "creditors", "domain": "v21_default", "outcome": "executed", "amount": dev.total_cds_payout, "note": f"宣布主权主动违约(回收率{dev.recovery_ratio*100:.0f}%, 触发{dev.cds_triggered_count}单CDS赔付{dev.total_cds_payout})"})
+
+                    # v2.1 欧式大宗商品期权（Call 涨价封顶权 / Put 跌价托底险）
+                    bopt = adv.get("buy_option")
+                    if features.is_action_allowed("buy_option") and isinstance(bopt, dict):
+                        o_bank = str(bopt.get("seller_bank") or "")
+                        if o_bank not in fin_ids:
+                            o_bank = max(fin_ids, key=lambda f: int(ws.available_cash_of(f)))
+                        o_asset = str(bopt.get("asset") or "grain")
+                        o_type = str(bopt.get("option_type") or "").lower()
+                        try:
+                            o_k = float(bopt.get("strike_price") or 0.0)
+                            o_qty = int(bopt.get("qty") or 0)
+                            o_term = int(bopt.get("term_weeks") or 8)
+                        except (TypeError, ValueError):
+                            o_k, o_qty, o_term = 0.0, 0, 8
+                        if o_type in ("call", "put") and o_k > 0 and o_qty > 0 and pid != o_bank:
+                            o_spot = float(_avg_world_prices().get(o_asset, o_k))
+                            orec = option_desk.buy_option(
+                                buyer_id=pid, seller_id=o_bank, asset_id=o_asset, option_type=o_type,
+                                strike_price=o_k, qty=o_qty, spot_price=o_spot, week=week, term_weeks=o_term,
+                                tx_prefix=next_tx(f"opt_{pid}_w{week}")
+                            )
+                            if orec:
+                                options_opened_cnt += 1
+                                actions_log.append({"week": week, "actor": pid, "target": o_bank, "domain": "v21_option", "outcome": "executed", "amount": orec.premium_paid, "note": f"买入欧式期权 {orec.option_id} {o_type.upper()} {o_asset}x{o_qty} K={o_k}"})
+
                 # 3B-3) 系统机遇任务抉择（需付出代价换取发展机会）
                 opp = pending_opps.get(pid)
                 if opp is not None and bool(dec.get("accept_opportunity", False)):
@@ -1498,6 +1770,11 @@ async def run_llm_simulation(
             talent_office.return_expired(week=week)
             recon_desk.collect_weekly_repayments(week=week, tx_prefix=next_tx(f"reconrep_w{week}"))
             hedge_desk.expire_old(week=week)
+            fwd_reps = long_fwd_book.settle_due(week=week, tx_prefix=next_tx(f"fwdset_w{week}"))
+            long_fwds_settled_cnt += sum(1 for r in fwd_reps if r.get("status") == "settled")
+            cds_desk.collect_weekly_spreads(week=week, tx_prefix=next_tx(f"cdswk_w{week}"))
+            opt_reps = option_desk.settle_due(week=week, current_prices=_avg_world_prices(), tx_prefix=next_tx(f"optset_w{week}"))
+            options_exercised_cnt += sum(1 for r in opt_reps if r.get("status") == "exercised")
             # v2.0 每周按宏观基本面/固定储备/AMM池更新 6 种货币实时汇率
             if fx_desk is not None:
                 fx_macro: dict[str, dict[str, float]] = {}
@@ -1640,11 +1917,12 @@ async def run_llm_simulation(
             w = csv.DictWriter(f, fieldnames=list(actions_log[0].keys()))
             w.writeheader()
             w.writerows(actions_log)
-    if diplomacy_log:
+    comms_rows = comms_hub.export_log_rows()
+    if comms_rows:
         with (out_dir / "diplomacy_log.csv").open("w", newline="", encoding="utf-8-sig") as f:
-            w = csv.DictWriter(f, fieldnames=["week", "from", "to", "intent", "message"])
+            w = csv.DictWriter(f, fieldnames=["week", "channel_kind", "channel_id", "from", "to", "intent", "message"])
             w.writeheader()
-            w.writerows(diplomacy_log)
+            w.writerows(comms_rows)
 
     init_cash = sum(r["total_cash"] for r in weekly_rows if r["week"] == 0)
     end_cash = sum(r["total_cash"] for r in weekly_rows if r["week"] == completed_weeks)
@@ -1693,6 +1971,15 @@ async def run_llm_simulation(
             "exile_restorations": exile_restorations_cnt,
             "diplomacy_4d_events_recorded": len(diplomacy_ledger.event_log),
         },
+        "v2_1_derivatives_stats": {
+            "long_forwards_signed": long_fwds_signed_cnt,
+            "long_forwards_settled": long_fwds_settled_cnt,
+            "cds_opened": cds_opened_cnt,
+            "cds_transferred": cds_transferred_cnt,
+            "sovereign_defaults_declared": sovereign_defaults_cnt,
+            "options_opened": options_opened_cnt,
+            "options_exercised": options_exercised_cnt,
+        },
         "macro_leverage_metrics": compute_macro_leverage_report(
             weekly_rows=weekly_rows,
             master_entries=bus.master_entries,
@@ -1712,12 +1999,68 @@ async def run_llm_simulation(
         "final_sovereign_ratings": sovereign_ratings_map,
         "border_veins_end": [v.to_public_dict() for v in border_veins],
         "final_exchange_prices": exchange_prices,
-        "diplomacy_messages_count": len(diplomacy_log),
+        "diplomacy_messages_count": len(comms_rows),
+        "comms_stats": comms_hub.summary_stats(),
         "tech_rd_completed": len(tech_eng.ip_records),
         "opportunities_accepted": opp_accepted_count,
         "weather_history": weather_log,
         "output_dir": str(out_dir),
     }
+    (out_dir / "run_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # 自动保存 checkpoint.pkl，随时支持 --resume-from <目录> --extra-weeks N 无缝续跑
+    saved_events = list(getattr(ws.clock, "_events", []))
+    try:
+        if hasattr(ws.clock, "_events"):
+            ws.clock._events = []
+        ckpt_state = {
+            "ws": ws, "bus": bus, "finance_dom": finance_dom, "tech_eng": tech_eng,
+            "exchange_svc": exchange_svc, "military_svc": military_svc, "border_veins": border_veins,
+            "bullion_pledged": bullion_pledged, "receipt_collateral": receipt_collateral,
+            "futures_house": futures_house, "factoring_svc": factoring_svc, "talent_office": talent_office,
+            "offtake_book": offtake_book, "reparation_book": reparation_book,
+            "diplomacy_ledger": diplomacy_ledger, "comms_hub": comms_hub,
+            "hedge_desk": hedge_desk, "recon_desk": recon_desk, "restoration_office": restoration_office,
+            "long_fwd_book": long_fwd_book, "cds_desk": cds_desk, "option_desk": option_desk,
+            "fx_desk": fx_desk, "fx_init_rates": fx_init_rates, "bank_deposits": bank_deposits,
+            "factions_state": factions_state, "exiled_log": exiled_log,
+            "last_region_price": last_region_price, "exchange_prices": exchange_prices,
+            "base_cpi_prices": base_cpi_prices, "current_weather": current_weather,
+            "weather_log": weather_log, "pending_opps": pending_opps,
+            "opp_accepted_count": opp_accepted_count, "in_transit_by_dest": in_transit_by_dest,
+            "active_escorts": active_escorts, "diplomacy_inbox": diplomacy_inbox,
+            "diplomacy_log": diplomacy_log, "actions_log": actions_log,
+            "weekly_rows": weekly_rows, "war_log": war_log,
+            "standing_war_ins": standing_war_ins, "standing_transit_ins": standing_transit_ins,
+            "hub_recent_vol": hub_recent_vol, "sovereign_ratings_map": sovereign_ratings_map,
+            "happiness_map": happiness_map, "last_war_week": last_war_week,
+            "tx_seq": tx_seq, "mov_seq": mov_seq, "war_seq": war_seq,
+            "futures_opened_cnt": futures_opened_cnt, "receipts_issued_cnt": receipts_issued_cnt,
+            "factoring_deals_cnt": factoring_deals_cnt, "war_bonds_issued_cnt": war_bonds_issued_cnt,
+            "talent_leases_cnt": talent_leases_cnt, "offtakes_signed_cnt": offtakes_signed_cnt,
+            "offtake_deliveries_cnt": offtake_deliveries_cnt, "arbitrage_deals_cnt": arbitrage_deals_cnt,
+            "reparation_installments_paid": reparation_installments_paid,
+            "insurance_policies_cnt": insurance_policies_cnt, "insurance_claims_paid": insurance_claims_paid,
+            "bilateral_hedges_cnt": bilateral_hedges_cnt, "bond_credit_ins_cnt": bond_credit_ins_cnt,
+            "hedge_claims_paid": hedge_claims_paid, "recon_swaps_cnt": recon_swaps_cnt,
+            "sublicenses_sold_cnt": sublicenses_sold_cnt, "exile_restorations_cnt": exile_restorations_cnt,
+            "fx_trades_cnt": fx_trades_cnt, "long_fwds_signed_cnt": long_fwds_signed_cnt,
+            "long_fwds_settled_cnt": long_fwds_settled_cnt, "cds_opened_cnt": cds_opened_cnt,
+            "cds_transferred_cnt": cds_transferred_cnt, "sovereign_defaults_cnt": sovereign_defaults_cnt,
+            "options_opened_cnt": options_opened_cnt, "options_exercised_cnt": options_exercised_cnt,
+            "pending_shipments_meta": [pm for pm in pending_shipments_meta if not pm["mov"].completed],
+            "rng_state": rng.getstate(), "completed_weeks": completed_weeks,
+        }
+        with (out_dir / "checkpoint.pkl").open("wb") as f_ck:
+            pickle.dump(ckpt_state, f_ck)
+        summary["checkpoint_path"] = str(out_dir / "checkpoint.pkl")
+    finally:
+        if hasattr(ws.clock, "_events"):
+            ws.clock._events = saved_events
+
+    if export_novel:
+        jp, mp, _ = export_novel_dossier(out_dir)
+        summary["novel_studio_outputs"] = {"dossier_json": str(jp), "chronicle_md": str(mp)}
     (out_dir / "run_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     return summary
 
@@ -1753,6 +2096,28 @@ def main() -> None:
         choices=["mixed", "macro_float", "pegged", "amm_pool"],
         help="v2.0 多货币汇率制度：mixed（按配置文件各币种独立）/ macro_float / pegged / amm_pool",
     )
+    parser.add_argument(
+        "--legacy-ambition",
+        action="store_true",
+        help="开启青史留名执政志向指令（鼓励战略创造力，绝不提及小说）",
+    )
+    parser.add_argument(
+        "--export-novel-dossier",
+        action="store_true",
+        help="跑完后自动用 V2 Novel Studio 导出无主题史实档案(JSON+Markdown)",
+    )
+    parser.add_argument(
+        "--resume-from",
+        type=str,
+        default=None,
+        help="从指定旧模拟目录的 checkpoint.pkl 无缝接着往后跑",
+    )
+    parser.add_argument(
+        "--extra-weeks",
+        type=int,
+        default=52,
+        help="配合 --resume-from 使用：在原进度基础上继续往后跑多少周（默认 52 周）",
+    )
     args = parser.parse_args()
     custom_list = [x.strip() for x in args.enable_features.split(",") if x.strip()]
     res = asyncio.run(
@@ -1765,6 +2130,10 @@ def main() -> None:
             feature_tier=args.feature_tier,
             enable_features=custom_list,
             fx_regime=args.fx_regime,
+            legacy_ambition=args.legacy_ambition,
+            export_novel=args.export_novel_dossier,
+            resume_from=Path(args.resume_from) if args.resume_from else None,
+            extra_weeks=args.extra_weeks,
         )
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))

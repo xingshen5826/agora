@@ -277,3 +277,151 @@ def test_v2_zero_dep_bidirectional_and_dual_time():
     assert abs(step_c.pro_rata_weeks - 0.5) < 1e-6
 
 
+def test_v2_novel_studio_timescale_and_dossier():
+    from agora_engine.sdk.novel_studio import compute_adaptive_timescale, export_novel_dossier
+
+    # 1) 验证事件密度自适应放大：高密度战乱局跨度 > 低密度和平局，且严格落在 [20, 50] 历史年
+    ts_calm = compute_adaptive_timescale(
+        engine_weeks=78, wars_count=0, exiles_count=0, tech_count=5, diplomacy_count=600, major_finance_count=2, weather_shifts=4
+    )
+    ts_epic = compute_adaptive_timescale(
+        engine_weeks=78, wars_count=8, exiles_count=2, tech_count=12, diplomacy_count=1800, major_finance_count=20, weather_shifts=6
+    )
+    assert 20 <= ts_calm.narrative_years < ts_epic.narrative_years <= 50
+    assert "纪元第" in ts_epic.format_week(39)
+
+    # 2) 用已有实盘/Mock 目录实测导出无主题历史档案 JSON + 史官体 Markdown
+    sample_dir = Path("sim_outputs/v2_full_dlc_qwen38flash_live")
+    if sample_dir.is_dir():
+        jp, mp, dos = export_novel_dossier(sample_dir)
+        assert jp.is_file() and mp.is_file()
+        assert dos["theme_mode"] == "theme_agnostic"
+        assert len(dos["polis_dossiers"]) == 12
+        assert dos["polis_dossiers"][0]["worldbuilding_skin"]["custom_nation_name"] is None
+
+
+def test_v2_four_channel_comms_and_isolation():
+    from agora_engine.core.comms import DiplomaticCommsHub
+
+    hub = DiplomaticCommsHub(["agr_north", "trade_east", "fin_crown", "mil_iron", "mil_vanguard"])
+
+    # 1) 世界公聊：全图可见
+    assert hub.post_public(week=1, sender_id="mil_iron", content="东境金矿主权归我方所有！", intent="warn") is not None
+    assert len(hub.view_for("agr_north")["public_board"]) == 1
+    assert len(hub.view_for("mil_vanguard")["public_board"]) == 1
+
+    # 2) 阵营内部群：仅同阵营成员可见
+    assert hub.post_faction(
+        week=2,
+        sender_id="agr_north",
+        faction_name="Iron Pact",
+        faction_members=["agr_north", "mil_iron"],
+        content="本季全力保障同盟军粮",
+    ) is not None
+    assert "faction_chat" in hub.view_for("mil_iron", faction_name="Iron Pact")
+    assert "faction_chat" not in hub.view_for("mil_vanguard", faction_name="Other")
+
+    # 3) 自由拉群（跨阵营三方私密小群）：非群成员严禁偷看或发言
+    grp = hub.create_group(week=3, creator_id="agr_north", name="三方保理密室", members=["trade_east", "fin_crown"])
+    assert grp is not None and len(grp.members) == 3
+    assert hub.post_group(week=3, sender_id="fin_crown", group_id=grp.group_id, content="给你们降息2%") is not None
+    # 非群成员 mil_vanguard 企图发言 -> 必须被拒绝，且视图不可见该群
+    assert hub.post_group(week=3, sender_id="mil_vanguard", group_id=grp.group_id, content="我想偷听") is None
+    assert "group_chat" not in hub.view_for("mil_vanguard")
+    assert len(hub.view_for("trade_east")["group_chat"]) == 1
+
+    # 4) 私聊 + 统计校验
+    assert hub.post_private(week=4, sender_id="trade_east", to_id="agr_north", content="私下给94折") is not None
+    assert len(hub.view_for("agr_north")["private_inbox"]) == 1
+    assert "private_inbox" not in hub.view_for("mil_iron")
+    st = hub.summary_stats()
+    assert st == {"public": 1, "faction": 1, "group": 1, "private": 1, "groups_created": 1}
+
+
+def test_v2_long_forwards_sovereign_default_and_cds():
+    from agora_engine.core.diplomacy import MultilateralDiplomacyLedger
+    from agora_engine.domains.cds_and_forwards import LongTermForwardBook, SovereignCDSDesk
+
+    cfg = WorldConfig.load_json(Path("presets/world_12_balanced_v2.json"))
+    ws = build_world_from_config(cfg)
+    bus = SettlementBus(ws)
+    dip = MultilateralDiplomacyLedger(sorted(str(p) for p in ws.profiles.keys()))
+
+    # 1) 测试 16 周 OTC 长期远期合约（正常交割 + 违约扣商业信用）
+    fwd_book = LongTermForwardBook(ws, bus, diplomacy=dip)
+    f1 = fwd_book.sign_forward(seller_id="agr_north", buyer_id="mil_iron", asset_id="grain", qty=20, locked_price=14.0, week=1, term_weeks=16)
+    f2 = fwd_book.sign_forward(seller_id="tech_guild", buyer_id="trade_east", asset_id="arms_t4", qty=999, locked_price=40.0, week=1, term_weeks=16)
+    assert f1 is not None and f2 is not None
+    bus.apply_effects([ProduceOrConsumeEffect(tx_id="s:g", polis_id=PolisId("agr_north"), asset_id=AssetId("grain"), delta=30.0, reason="seed")])
+    reps = fwd_book.settle_due(week=17)
+    assert any(r["forward_id"] == f1.forward_id and r["status"] == "settled" for r in reps)
+    assert any(r["forward_id"] == f2.forward_id and r["status"] == "defaulted_seller" for r in reps)
+    assert dip.get_relation("trade_east", "tech_guild").commercial_reliability < 0.45
+
+    # 2) 测试《大空头》完整闭环：裸买低价 CDS -> 评级暴跌后二级市场高价转手套利 -> 主权主动违约触发赔付
+    cds_desk = SovereignCDSDesk(ws, bus, diplomacy=dip)
+    # 战争初期 mil_vanguard 为 AA (PD=3%)，trade_east 完全不持有其债券却裸买 2000 名义本金 CDS
+    cds = cds_desk.buy_cds(
+        buyer_id="trade_east",
+        seller_id="fin_crown",
+        reference_entity="mil_vanguard",
+        notional=2000,
+        reference_implied_pd=0.03,
+        week=5,
+        term_weeks=16,
+    )
+    assert cds is not None
+    # 战事恶化至第 10 周，mil_vanguard 信用跌至 CCC (PD=45%) -> CDS 二级市场公允市值暴涨！
+    mtm_w10 = cds_desk.quote_secondary_mtm(cds_id=cds.cds_id, current_reference_pd=0.45, week=10)
+    assert mtm_w10 > 200.0
+    # trade_east 在二级市场高价把 CDS 转手卖给 agr_north，提前落袋赚取资本利得
+    xf = cds_desk.transfer_cds(cds_id=cds.cds_id, new_buyer_id="agr_north", current_reference_pd=0.45, week=10)
+    assert xf is not None and xf["from_buyer"] == "trade_east" and xf["to_buyer"] == "agr_north" and xf["price"] > 200
+
+    # 第 12 周 mil_vanguard 宣布主权主动违约（30% 回收率）-> 触发 fin_crown 向新持有人 agr_north 赔付 1400 金币
+    def_ev = cds_desk.declare_sovereign_default(defaulter_id="mil_vanguard", week=12, recovery_ratio=0.30)
+    assert def_ev.cds_triggered_count == 1
+    assert def_ev.total_cds_payout == 1400
+    assert dip.get_relation("fin_crown", "mil_vanguard").financial_credit < 0.35
+
+    ok, msg = ws.verify_all_conservation()
+    assert ok, msg
+
+
+def test_v2_european_options_call_and_put():
+    import math
+    from agora_engine.core.pricing import compute_european_option_premium
+    from agora_engine.domains.cds_and_forwards import EuropeanOptionDesk
+
+    # 1) 验证 Black-Scholes 看涨-看跌平价关系（loading=0 时：C - P == S - K*e^(-rT)）
+    s, k, r, t = 16.0, 16.0, 0.04, 8 / 52.0
+    c0 = compute_european_option_premium(option_type="call", spot_price=s, strike_price=k, term_weeks=8, annual_risk_free_rate=r, annual_volatility=0.35, loading_factor=0.0)
+    p0 = compute_european_option_premium(option_type="put", spot_price=s, strike_price=k, term_weeks=8, annual_risk_free_rate=r, annual_volatility=0.35, loading_factor=0.0)
+    assert abs((c0 - p0) - (s - k * math.exp(-r * t))) < 1e-2
+
+    # 2) 验证涨价封顶权(Call)与跌价托底险(Put)到期现金清算
+    cfg = WorldConfig.load_json(Path("presets/world_12_balanced_v2.json"))
+    ws = build_world_from_config(cfg)
+    bus = SettlementBus(ws)
+    desk = EuropeanOptionDesk(ws, bus)
+
+    # mil_iron 买粮食 Call (K=18, qty=100) 防大旱涨价；agr_north 买粮食 Put (K=14, qty=100) 防丰年滞销
+    opt_call = desk.buy_option(buyer_id="mil_iron", seller_id="fin_crown", asset_id="grain", option_type="call", strike_price=18.0, qty=100, spot_price=15.0, week=1, term_weeks=8)
+    opt_put = desk.buy_option(buyer_id="agr_north", seller_id="fin_crown", asset_id="grain", option_type="put", strike_price=14.0, qty=100, spot_price=15.0, week=1, term_weeks=8)
+    assert opt_call is not None and opt_put is not None
+
+    # 第 9 周遭遇大旱，粮价暴涨至 26.0 -> Call 行权大赚 (26-18)*100=800；Put 虚值作废仅亏权利金
+    reps = desk.settle_due(week=9, current_prices={"grain": 26.0})
+    rep_c = next(x for x in reps if x["option_id"] == opt_call.option_id)
+    rep_p = next(x for x in reps if x["option_id"] == opt_put.option_id)
+    assert rep_c["status"] == "exercised" and rep_c["payout"] == 800 and rep_c["buyer_net_pnl"] > 0
+    assert rep_p["status"] == "expired_otm" and rep_p["payout"] == 0 and rep_p["buyer_net_pnl"] == -opt_put.premium_paid
+
+    ok, msg = ws.verify_all_conservation()
+    assert ok, msg
+
+
+
+
+
+
