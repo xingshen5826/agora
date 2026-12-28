@@ -474,17 +474,13 @@ def test_v2_sensitivity_scanner_and_guardrails():
     md = render_markdown_report(report)
     assert "参数敏感性体检报告" in md and "国内税收货币化系数" in md
 
-    # 验证拉弗曲线（高税率见顶回落）与逆周期货币稳压器（通缩托底/过热降温）
-    from agora_engine.core.fiscal import counter_cyclical_scale_stabilizer, laffer_compliance_factor
+    # 验证拉弗曲线（高税率见顶回落）
+    from agora_engine.core.fiscal import laffer_compliance_factor
 
     eff_15 = 0.15 * laffer_compliance_factor(0.15)
     eff_26 = 0.26 * laffer_compliance_factor(0.26)
     eff_42 = 0.42 * laffer_compliance_factor(0.42)
     assert eff_26 > eff_15 and eff_42 < eff_26, (eff_15, eff_26, eff_42)
-
-    s_defl, m_defl = counter_cyclical_scale_stabilizer(2.85, world_m2_growth_pct=-30.0)
-    s_over, m_over = counter_cyclical_scale_stabilizer(2.85, world_m2_growth_pct=50.0)
-    assert m_defl > 1.2 and m_over < 0.8 and s_defl > s_over
 
 
 

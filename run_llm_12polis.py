@@ -1844,20 +1844,8 @@ async def run_llm_simulation(
                     for mb_id in members[i_m + 1 :]:
                         _adjust_trust(ws, ma_id, mb_id, mil=+0.02, trade=+0.02, fin=+0.01)
 
-            cur_world_cash_now = sum(int(ws.cash_of(p)) for p in polis_ids)
-            cur_m2_growth_pct = (
-                (cur_world_cash_now - init_world_cash_ref) / max(1, init_world_cash_ref) * 100.0
-            )
             for pid in polis_ids:
-                collect_weekly_domestic_tax(
-                    ws,
-                    bus,
-                    pid,
-                    config=cfg,
-                    week_index=week,
-                    turnover_tax_share=0.45,
-                    world_m2_growth_pct=cur_m2_growth_pct,
-                )
+                collect_weekly_domestic_tax(ws, bus, pid, config=cfg, week_index=week, turnover_tax_share=0.45)
                 m = compute_polis_metrics(ws, pid, config=cfg)
                 maint_inv = int(round(m.macro.depreciation_delta_k)) if int(ws.available_cash_of(pid)) >= 600 else 0
                 repair_r = 0.08 if ws.profiles[PolisId(pid)].params.facility_integrity < 0.96 and int(ws.available_cash_of(pid)) >= 600 else 0.0
