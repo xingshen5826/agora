@@ -87,6 +87,7 @@ def test_v2_catalog_recipes_and_archetype_routing():
     assert ok, msg
 
 
+
 def test_v2_fx_six_currencies_and_three_regimes():
     desk = MultiCurrencyFXDesk.load_file(Path("presets/currencies_v2_default.json"))
     assert len(desk.currencies) == 6  # >= 5 种货币要求
@@ -388,6 +389,7 @@ def test_v2_long_forwards_sovereign_default_and_cds():
     assert ok, msg
 
 
+
 def test_v2_european_options_call_and_put():
     import math
     from agora_engine.core.pricing import compute_european_option_premium
@@ -419,6 +421,72 @@ def test_v2_european_options_call_and_put():
 
     ok, msg = ws.verify_all_conservation()
     assert ok, msg
+
+
+def test_v2_sensitivity_scanner_and_guardrails():
+    from agora_engine.core.sensitivity import (
+        ParameterSpec,
+        render_markdown_report,
+        run_sensitivity_scan,
+    )
+
+    # 用确定性解析响应模型快速验证 OAT 弹性排序、通配符缩放、安全边界与 Markdown 渲染
+    def _fake_runner(cfg, weeks, seed, tier, fx):
+        scale = float(cfg["rates"]["domestic_tax_cash_scale"])
+        avg_tax = sum(p["tax_rate"] for p in cfg["initial_polises"].values()) / len(cfg["initial_polises"])
+        freight = float(cfg["trade_and_war"]["default_freight_per_unit"])
+        m2_growth = (scale - 2.85) * 40.0 + (avg_tax - 0.1425) * 200.0
+        cpi_infl = (scale - 2.85) * 15.0 + 0.0 * freight
+        return {
+            "cpi_inflation_pct": round(cpi_infl, 2),
+            "money_supply_growth_pct": round(m2_growth, 2),
+            "wars_count": 2,
+            "exiled_polises": [{}] * (5 if scale > 4.5 else 1),
+            "conservation": [True, "ok"],
+            "macro_leverage_metrics": {
+                "world": {"wealth_multiple": 1.25},
+                "trade_leverage": {"trade_capital_leverage": 1.8},
+                "finance_leverage": {"bank_equity_multiplier": 1.4},
+            },
+        }
+
+    specs = (
+        ParameterSpec("rates.domestic_tax_cash_scale", "国内税收货币化系数"),
+        ParameterSpec("initial_polises.*.tax_rate", "各城邦实际税率"),
+        ParameterSpec("trade_and_war.default_freight_per_unit", "基准单位运费"),
+    )
+    report = run_sensitivity_scan(
+        preset_path=Path("presets/world_12_balanced_v2.json"),
+        parameters=specs,
+        weeks=12,
+        delta_pct=0.20,
+        probe_top_n=1,
+        runner=_fake_runner,
+    )
+    ranking = report["sensitivity_ranking"]
+    assert ranking[0]["path"] == "rates.domestic_tax_cash_scale"
+    assert ranking[-1]["path"] == "trade_and_war.default_freight_per_unit"
+    assert ranking[-1]["composite_sensitivity"] == 0.0
+    # 1.8x (5.13 > 4.5) 应触发“大面积灭国”告警，安全上限应低于 5.13
+    probe0 = report["safe_operating_ranges"][0]
+    assert probe0["all_points_healthy"] is False
+    assert probe0["safe_max"] is not None and probe0["safe_max"] < 4.5
+    md = render_markdown_report(report)
+    assert "参数敏感性体检报告" in md and "国内税收货币化系数" in md
+
+    # 验证拉弗曲线（高税率见顶回落）与逆周期货币稳压器（通缩托底/过热降温）
+    from agora_engine.core.fiscal import counter_cyclical_scale_stabilizer, laffer_compliance_factor
+
+    eff_15 = 0.15 * laffer_compliance_factor(0.15)
+    eff_26 = 0.26 * laffer_compliance_factor(0.26)
+    eff_42 = 0.42 * laffer_compliance_factor(0.42)
+    assert eff_26 > eff_15 and eff_42 < eff_26, (eff_15, eff_26, eff_42)
+
+    s_defl, m_defl = counter_cyclical_scale_stabilizer(2.85, world_m2_growth_pct=-30.0)
+    s_over, m_over = counter_cyclical_scale_stabilizer(2.85, world_m2_growth_pct=50.0)
+    assert m_defl > 1.2 and m_over < 0.8 and s_defl > s_over
+
+
 
 
 

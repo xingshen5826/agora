@@ -136,12 +136,14 @@ def _region_and_hub(pid: str) -> tuple[str, str]:
     return "central", "trade_east"
 
 
-def build_asymmetric_map_dynamic(ws) -> None:
-    """根据当前城邦列表构建不对称东/西/中三区地理拓扑（兼容 agr_delta 或 tech_guild）。"""
+def build_asymmetric_map_dynamic(ws, cfg: WorldConfig | None = None) -> None:
+    """根据当前城邦列表构建不对称东/西/中三区地理拓扑（按 config.trade_and_war.default_freight_per_unit 等比缩放运费）。"""
     pids = sorted(str(p) for p in ws.profiles.keys())
     east = [p for p in pids if p in EAST_REGION]
     west = [p for p in pids if p in WEST_REGION]
     central = [p for p in pids if p not in EAST_REGION and p not in WEST_REGION]
+    base_f = float(getattr(getattr(cfg, "trade_and_war", None), "default_freight_per_unit", 2.0))
+    freight_scale = max(0.1, base_f / 2.0)
 
     def _link(a: str, b: str, dist_w: float, freight: float, raid: float) -> None:
         ws.world_map.add_route(
@@ -149,7 +151,7 @@ def build_asymmetric_map_dynamic(ws) -> None:
             destination=PolisId(b),
             distance_seconds=dist_w * SECONDS_PER_WEEK,
             capacity_per_week=500.0,
-            base_freight_per_unit=freight,
+            base_freight_per_unit=round(freight * freight_scale, 4),
             base_raid_risk=raid,
             bidirectional=True,
         )
@@ -207,7 +209,7 @@ async def run_llm_simulation(
     tech_eng = TechEngine(ws, bus, diffusion_decay_rate=0.38, next_gen_decay_factor=0.40)
     exchange_svc = ExchangeService(ws, bus)
     military_svc = MilitaryService(ws, bus, world_config=cfg)
-    build_asymmetric_map_dynamic(ws)
+    build_asymmetric_map_dynamic(ws, cfg=cfg)
 
     polis_ids = sorted(str(p) for p in ws.profiles.keys())
     trade_ids = [p for p in polis_ids if p.startswith("trade_")]
@@ -1842,8 +1844,20 @@ async def run_llm_simulation(
                     for mb_id in members[i_m + 1 :]:
                         _adjust_trust(ws, ma_id, mb_id, mil=+0.02, trade=+0.02, fin=+0.01)
 
+            cur_world_cash_now = sum(int(ws.cash_of(p)) for p in polis_ids)
+            cur_m2_growth_pct = (
+                (cur_world_cash_now - init_world_cash_ref) / max(1, init_world_cash_ref) * 100.0
+            )
             for pid in polis_ids:
-                collect_weekly_domestic_tax(ws, bus, pid, config=cfg, week_index=week, turnover_tax_share=0.45)
+                collect_weekly_domestic_tax(
+                    ws,
+                    bus,
+                    pid,
+                    config=cfg,
+                    week_index=week,
+                    turnover_tax_share=0.45,
+                    world_m2_growth_pct=cur_m2_growth_pct,
+                )
                 m = compute_polis_metrics(ws, pid, config=cfg)
                 maint_inv = int(round(m.macro.depreciation_delta_k)) if int(ws.available_cash_of(pid)) >= 600 else 0
                 repair_r = 0.08 if ws.profiles[PolisId(pid)].params.facility_integrity < 0.96 and int(ws.available_cash_of(pid)) >= 600 else 0.0
