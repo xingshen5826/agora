@@ -611,6 +611,91 @@ def test_v2_crisis_advisor_tooltips_and_non_invasive_execution():
     assert ok, msg
 
 
+def test_dev_tool_llm_cost_saver_end_to_end():
+    from tools.llm_cost_saver import (
+        BudgetExceededError,
+        CostSavingClient,
+        LosslessPromptCompactor,
+        PrefixCacheOptimizer,
+        diagnose_prompt_waste,
+    )
+
+    # 1) 验证缓存杀手识别与无损 JSON 瘦身
+    bad_sys = "你是策略AI，现在是第 12 回合 (2026-12-28)。"
+    audit = PrefixCacheOptimizer(min_cache_tokens=1024).audit_system_prompt(bad_sys)
+    assert audit.cache_ready is False
+    assert len(audit.cache_breakers) >= 2
+
+    compactor = LosslessPromptCompactor(drop_zero_fields=("debt",), list_window_limits={"logs": 2})
+    raw_state = {
+        "turn": 12,
+        "cash": 1234.56789,
+        "debt": 0,
+        "empty_str": "",
+        "none_val": None,
+        "logs": ["w1", "w2", "w3", "w4"],
+    }
+    compact_str, stats = compactor.compact_json(raw_state)
+    assert '"debt"' not in compact_str and '"empty_str"' not in compact_str and '"w1"' not in compact_str
+    assert '"w4"' in compact_str and stats.saved_chars_pct > 30.0
+
+    # 2) 验证透明客户端：路由、关闭常规思考链、缓存记账、空闲跳帧、预算熔断
+    captured_calls = []
+
+    class _FakeCompletions:
+        def create(self, **kwargs):
+            captured_calls.append(kwargs)
+            return {
+                "choices": [{"message": {"content": '{"action":"hold"}'}}],
+                "usage": {
+                    "prompt_tokens": 1600,
+                    "prompt_tokens_details": {"cached_tokens": 1200},
+                    "completion_tokens": 80,
+                },
+            }
+
+    class _FakeClient:
+        def __init__(self):
+            self.chat = type("_Chat", (), {"completions": _FakeCompletions()})()
+
+    saver = CostSavingClient(
+        _FakeClient(),
+        cheap_model="qwen3.8-flash",
+        strong_model="qwen-plus",
+        budget_cny=0.0008,
+        disable_thinking_on_routine=True,
+        enable_idle_skip=True,
+    )
+    static_rules = "静态世界规则。" * 400
+    r1 = saver.chat_json(agent_id="a1", system_static=static_rules, state_dict={"turn": 1, "cash": 500})
+    assert r1 == '{"action":"hold"}'
+    assert captured_calls[0]["model"] == "qwen3.8-flash"
+    assert captured_calls[0]["extra_body"]["enable_thinking"] is False
+
+    # 同状态第 2 回合触发空闲跳帧（不增加真实 API 调用）
+    r2 = saver.chat_json(agent_id="a1", system_static=static_rules, state_dict={"turn": 2, "cash": 500})
+    assert r2 == '{"action":"hold"}' and len(captured_calls) == 1 and saver.tracker.skipped_idle_calls == 1
+
+    # 关键回合自动切强模型且不强关思考链
+    r3 = saver.chat_json(agent_id="a1", system_static=static_rules, state_dict={"turn": 3, "cash": 400}, is_critical=True)
+    assert captured_calls[1]["model"] == "qwen-plus" and "extra_body" not in captured_calls[1]
+    assert saver.tracker.cache_hit_rate_pct == 75.0 and saver.tracker.saved_pct > 40.0
+
+    # 触发预算护栏熔断
+    hit_guardrail = False
+    try:
+        for i in range(10):
+            saver.chat_json(agent_id="a1", system_static=static_rules, state_dict={"turn": 10 + i, "cash": 400 + i})
+    except BudgetExceededError:
+        hit_guardrail = True
+    assert hit_guardrail is True
+
+    # 3) 验证 10 秒 Prompt 体检报告
+    diag = diagnose_prompt_waste(system_prompt=bad_sys, sample_state=raw_state, current_cost_per_run_cny=10.0)
+    assert 0.0 < diag["estimated_new_cost_cny"] < 10.0
+
+
+
 
 
 

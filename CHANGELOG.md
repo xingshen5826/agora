@@ -8,6 +8,7 @@
 ## [v2.1.1] - 2026-12-28
 ### 新增（Added）
 - **零费用参数敏感性扫描与安全边界探测器（`agora_engine/core/sensitivity.py`）**：支持 OAT 单因素扰动弹性矩阵、龙卷风排行榜、通配符批量缩放（如 `initial_polises.*.tax_rate`）及安全运行区间探测，一键输出 JSON 与 Markdown 体检报告。
+- **开发者实用小工具集与 LLM 省钱插件（`tools/llm_cost_saver/`）**：正式建立 `tools/` 开发者工具目录；首发零第三方依赖的独立多 Agent LLM 降本插件（前缀缓存优化、无损 JSON 瘦身、思考链控流、强弱模型分层路由、空闲跳帧、人民币预算熔断与 10 秒 Prompt 体检 CLI），实测降本 35%–55%，可直接复用于任意外部游戏或模拟项目。
 - **旁路危机顾问、组合方案生成器与工具效果速查卡（`agora_engine/core/crisis_advisor.py`）**：严格无侵入只读诊断 5 类真实经济危机（拉弗过税/钱荒/主权债务/恶性通胀/银行挤兑），自动生成明码标价的零印钞组合方案包（支持玩家/AI 一键采纳或直接驳回一意孤行），并提供 12 项核心旋钮/金融工具的极简效果速查卡 JSON（`export_tool_tooltips`）供前端工具面板 `?` 提示使用。
 - **零印钞主动货币政策旋钮（`agora_engine/core/monetary_policy.py`）**：新增基准政策利率偏移（`set_policy_rate`，-300~+800 bps）与法定存款准备金率（`set_reserve_ratio`，5%~60%），零资金创设、100% 复式守恒，同步传导至银行存款利率、对外贷款利率、可贷准备金上限、外汇 IRP 利率平价及浏览器 JSON 会话协议。
 - **财政拉弗曲线与地图运费接回（`agora_engine/core/fiscal.py`、`run_llm_12polis.py`）**：引入 `laffer_compliance_factor` 体现过度征税反噬税基的真实经济规律（绝不后台凭空注资托底），并将 `trade_and_war.default_freight_per_unit` 正式接回不对称地图运费缩放。

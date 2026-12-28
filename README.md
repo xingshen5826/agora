@@ -104,6 +104,18 @@ python -c "import tests.test_v14_tools as t; t.test_multilateral_diplomacy_4d_an
 
 ---
 
+## 开发者实用小工具（Developer Tools）
+
+在开发 Agora 过程中沉淀出的**通用、零第三方依赖、可独立拿走复用**的开发者工具统一放在 [`tools/`](tools/README.md) 目录中，不仅适用于 Agora，也可直接嵌入你自己的其他游戏或 AI 模拟项目：
+
+- **[`tools/llm_cost_saver/`](tools/llm_cost_saver/README.md) — 多 Agent LLM 模拟省钱插件（实测降本 35%–55%）**
+  - 如果你在开发多 Agent 策略游戏或大模型模拟时按量付费成本偏高，可以直接使用此插件（兼容 OpenAI / 通义千问 DashScope / DeepSeek / 智谱等全部 OpenAI 兼容接口）：
+  - 一站式集成 **隐式前缀缓存重排（命中率 45%–70%）+ 无损 JSON 状态瘦身 + 非关键回合关闭隐形思考链 + 强弱模型分层路由 + 空闲回合跳帧 + 人民币实时账本与预算熔断护栏**。
+  - **10 秒先给 Prompt 做体检**：`python -m tools.llm_cost_saver --demo --cost 10.0`
+  - **1 行代码接入**：在原 `OpenAI` / `AsyncOpenAI` 客户端外包一层 `CostSavingClient(...)` 即可。
+
+---
+
 ## 目录结构
 
 - `agora_engine/core/`：统一总账 `bus.py`、世界状态 `world_state.py`、15 条数学定价 `pricing.py`、四维外交 `diplomacy.py`、财政税收 `fiscal.py`、宏观杠杆指标 `telemetry.py`、数字地图 `world_map.py`

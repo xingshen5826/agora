@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agora-llm-cost-saver"
+version = "1.0.0"
+description = "Zero-dependency multi-agent LLM simulation cost optimizer (prefix cache, lossless JSON compaction, tiered routing, thinking control, CNY budget guardrail)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.setuptools]
+packages = ["llm_cost_saver"]
+
+[tool.setuptools.package-dir]
+llm_cost_saver = "."
