@@ -1,8 +1,23 @@
-# Agora Engine（城邦广场）v2.0.0 正式版
+# Agora Engine（城邦广场）v2.1.1
 
-**零第三方强依赖 · 浏览器/Pyodide 直接可跑 · 100% 复式守恒 · 全 JSON 双向实时协议的通用政治经济沙盒内核**
+**零第三方强依赖 · 浏览器/Pyodide 直接可跑 · 100% 复式守恒 · 全 JSON 双向实时协议 · 一键热更新的通用政治经济沙盒内核**
 
 Agora 是一个纯 Python 标准库打造的城邦政治经济沙盒内核：规则与展示层彻底解耦，既可独立运行 12 国大模型自主演化，也可作为**嵌入式经济与金融内核**无缝植入任意外部策略游戏或浏览器前端（同时支持连续时钟与回合制“全员点击下一周”）。
+
+## 10 秒无缝升级与回滚（老用户不用重装）
+
+- **方式一（嵌入自己项目推荐 · 一行 `pip` 增量升级/回滚）**：
+  ```bash
+  # 升级到 GitHub 最新版（零第三方依赖，不碰你自己的代码与配置）
+  pip install --upgrade git+https://github.com/xingshen5826/agora.git
+
+  # 锁定或秒回滚到任意历史版本
+  pip install git+https://github.com/xingshen5826/agora.git@v2.1.0
+  ```
+- **方式二（本地文件夹用户 · 双击一键安全更新）**：
+  - 双击根目录 **`更新Agora.bat`**（或运行 `python agora_updater.py`）打开图形窗口，支持联网检查更新、离线 ZIP 导入升级、自动备份到 `.backup/`、一键回滚与升级后内核自检。
+  - **目录隔离约定**：请把你的自定义配方 JSON、货币表或桥接代码放在 **`custom/`** 目录中，更新器永远不会触碰 `custom/`、`.env` 与 `sim_outputs/`。
+  - 每次版本差异与兼容性请见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 

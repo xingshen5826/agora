@@ -12,6 +12,9 @@ __pycache__/
 # Local simulation outputs, snapshots & release archives
 sim_outputs/
 snapshots/
+.backup/
+build/
+dist/
 agora_session_log.json
 *.zip
 .DS_Store

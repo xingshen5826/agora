@@ -1,0 +1,42 @@
+# Changelog（版本更新日志）
+
+本文件记录 **Agora Engine** 每次发布的变更内容与接口兼容性说明。  
+如果你将 Agora 嵌入外部游戏或工具中，升级前只需扫一眼对应版本的 **Breaking Changes（破坏性变更）** 栏即可。
+
+---
+
+## [v2.1.1] - 2026-12-28
+### 新增（Added）
+- **标准 Python 包化（`pyproject.toml` + `agora_engine/__version__.py`）**：支持一行命令 `pip install --upgrade git+https://github.com/xingshen5826/agora.git` 增量更新，或通过 `@v2.1.1` 锁定/回滚任意历史版本，核心仍保持 100% 零第三方依赖。
+- **内置零依赖一键更新器（`agora_updater.py` + `更新Agora.bat`）**：提供图形窗口与命令行双模式，支持联网检查 GitHub 最新版 / 离线 ZIP 安全导入、升级前自动备份到 `.backup/`、严格跳过 `.env` 与 `custom/` 目录、一键回滚与升级后内核自检。
+- **目录隔离规范（`custom/`）**：明确 `agora_engine/` 为官方升级区，`custom/` 为用户自定义自留地。
+- **按真实计费权重计算 Token 预算（`TokenUsageTracker.billable_credits`）**：缓存命中按 `0.2x`、非缓存输入按 `1.0x`、输出按 `3.0x` 折算，避免开启前缀缓存后因原始 token 数偏大导致模拟提前触发护栏。
+
+### 破坏性变更（Breaking Changes）
+- **无**（100% 向后兼容 `v2.1.0` 与 `v2.0.0` 全部公开接口）。
+
+---
+
+## [v2.1.0] - 2026-12-27
+### 新增（Added）
+- **四大金融衍生品体系补全**（`agora_engine/domains/cds_and_forwards.py`）：新增 12–24 周长期远期协议（`LongTermForwardBook`）、主权违约机制与裸 CDS 信用违约互换（`SovereignCDSDesk`，支持二级市场盯市转让与按比例理赔）、纯 Python Black-Scholes 欧式期权（`EuropeanOptionDesk`）。
+- **四通道外交通讯中心**（`agora_engine/core/comms.py`）：支持全服公告（`public`）、阵营频道（`faction`）、2–5 国加密群聊（`group`）与双边私聊（`private`），并同步接入 `AgoraEmbeddedSession.export_comms_for`。
+- **Novel Studio 历史编年史生成器**（`agora_engine/sdk/novel_studio.py`）：无主题世界观历史档案导出，支持按事件密度将 78 引擎周自适应映射为 20–50 叙事年。
+- **无缝断点续跑（Checkpoint）**：模拟结束自动保存 `checkpoint.pkl`，支持 `--resume-from <目录> --extra-weeks N` 无缝续演。
+- **玩家与 AI 通用金融工具说明书**（`docs/金融工具说明书.md`）。
+
+### 破坏性变更（Breaking Changes）
+- **无**（在 `v2.0.0` 基础上纯增量扩展；原有 `AgoraEmbeddedSession`、`DualTimeController`、`FeatureFlags`、`Catalog`、`FX` 接口全部保持兼容）。
+
+---
+
+## [v2.0.0] - 2026-12-26
+### 新增（Added）
+- **100% 零第三方依赖内核**：内置纯 Python 复式总账 `PurePythonLedger` 与复合泊松精算分布，无需 `pip install` 即可直接嵌入浏览器 Pyodide 或轻量后端。
+- **五大类全配方化商品引擎**（`agora_engine/core/catalog.py` + `presets/catalog_v2_default.json`）。
+- **多货币与三模式外汇引擎**（`agora_engine/core/fx.py` + `presets/currencies_v2_default.json`）：原生支持 6 币种与 `pegged / macro_float / amm_pool` 三种汇率制度。
+- **三层模块化 + 自定义混搭功能开关**（`agora_engine/core/features.py`）：`core_only` / `advanced` / `full_dlc` / `custom([...])`。
+- **双向实时浏览器 JSON 会话与双时间模式**（`agora_engine/core/browser_json.py` + `agora_engine/core/time_adapter.py`）：同时支持连续时钟与回合制“全员点击下一周”。
+
+### 破坏性变更（Breaking Changes）
+- 面向外部游戏接入的全新 V2 架构基线；V1 原有 12 国模拟脚本与账本接口仍保持兼容。

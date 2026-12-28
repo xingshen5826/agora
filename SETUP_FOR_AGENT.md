@@ -1,6 +1,18 @@
-# SETUP_FOR_AGENT.md — Agora Engine v2.0.0 自动化部署与验收手册
+# SETUP_FOR_AGENT.md — Agora Engine v2.1.1 自动化部署、升级与验收手册
 
-如果你是协助开发者将 **Agora Engine v2.0.0** 植入浏览器游戏或本地运行的 AI Agent，请按以下步骤执行：
+如果你是协助开发者将 **Agora Engine** 植入浏览器游戏或本地运行的 AI Agent，请按以下步骤执行：
+
+## 0. 一键安装与后续无缝升级（无需重装）
+- **推荐（嵌入外部项目作为标准 Python 包）**：
+  ```bash
+  # 首次安装或随时一键升级到最新版（纯 Python 零第三方依赖）
+  python -m pip install --upgrade git+https://github.com/xingshen5826/agora.git
+
+  # 锁定或一键回滚到指定版本（例如 v2.1.0）
+  python -m pip install git+https://github.com/xingshen5826/agora.git@v2.1.0
+  ```
+- **如果是直接解压目录使用**：双击 `更新Agora.bat` 或运行 `python agora_updater.py --upgrade` 即可安全升级（自动备份到 `.backup/`，绝不覆盖 `.env` 与 `custom/`）；也可 `python agora_updater.py --rollback` 一键回滚。
+- 升级前建议扫一眼 `CHANGELOG.md` 确认是否存在 Breaking Changes。
 
 ## 1. 环境要求
 - **Python 3.11+**（核心引擎 **100% 纯 Python 标准库零第三方依赖**，可直接嵌入 Pyodide 浏览器 WASM 环境或轻量后端，无需安装任何第三方包即可运行全部经济/金融/外汇/配方/回合制逻辑！）

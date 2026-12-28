@@ -118,19 +118,40 @@ class TokenUsageTracker:
     prompt_tokens: int = 0
     cached_prompt_tokens: int = 0
     completion_tokens: int = 0
+    # 计费倍率权重（以 1 个普通未缓存输入 Token = 1.0 credit 为基准）
+    cached_input_mult: float = 0.20   # 命中前缀缓存按 2 折计费
+    output_mult: float = 3.00         # 输出 Token 按 3 倍输入价折算
+
+    @property
+    def uncached_prompt_tokens(self) -> int:
+        return max(0, self.prompt_tokens - self.cached_prompt_tokens)
 
     @property
     def total_tokens(self) -> int:
         return self.prompt_tokens + self.completion_tokens
 
-    def summary(self) -> dict[str, int]:
+    @property
+    def billable_credits(self) -> int:
+        """按倍率折算后的等效全价输入 Credits：uncached*1.0 + cached*0.2 + output*3.0。"""
+        return int(
+            round(
+                self.uncached_prompt_tokens * 1.0
+                + self.cached_prompt_tokens * self.cached_input_mult
+                + self.completion_tokens * self.output_mult
+            )
+        )
+
+    def summary(self) -> dict[str, int | float]:
         return {
             "calls": self.calls,
             "errors": self.errors,
             "prompt_tokens": self.prompt_tokens,
+            "uncached_prompt_tokens": self.uncached_prompt_tokens,
             "cached_prompt_tokens": self.cached_prompt_tokens,
             "completion_tokens": self.completion_tokens,
             "total_tokens": self.total_tokens,
+            "billable_credits": self.billable_credits,
+            "credit_multipliers": {"uncached_in": 1.0, "cached_in": self.cached_input_mult, "output": self.output_mult},
         }
 
 
@@ -190,7 +211,8 @@ class PolisDecisionClient:
         self.usage = TokenUsageTracker()
 
     def budget_exceeded(self) -> bool:
-        return self.usage.total_tokens >= self.config.max_total_tokens
+        # 预算护栏改按真实倍率折算后的等效计费 Credits 判定，不再被便宜的缓存 Token 虚高误拦
+        return self.usage.billable_credits >= self.config.max_total_tokens
 
     def _build_request_kwargs(self, model: str, user_content: str) -> dict[str, Any]:
         ml = model.lower()
