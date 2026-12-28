@@ -167,6 +167,7 @@ class AgoraEmbeddedSession:
         human_players: list[str] | None = None,
     ) -> None:
         from .comms import DiplomaticCommsHub
+        from .crisis_advisor import CrisisAdvisor
         from .monetary_policy import MonetaryPolicyBoard
         from .time_adapter import DualTimeController, TimeMode
 
@@ -179,6 +180,7 @@ class AgoraEmbeddedSession:
             self.catalog.sync_to_world(self.ws)
         self.comms_hub = DiplomaticCommsHub([str(p) for p in self.ws.profiles.keys()])
         self.policy_board = MonetaryPolicyBoard([str(p) for p in self.ws.profiles.keys()])
+        self.crisis_advisor = CrisisAdvisor()
         self.time_ctrl = DualTimeController(
             ws.clock,
             mode=TimeMode(time_mode),
@@ -334,6 +336,23 @@ class AgoraEmbeddedSession:
             self.event_buffer.append(ev)
             return {"ok": True, "result": ev}
 
+        if action == "set_tax_rate":
+            pid = PolisId(polis_id)
+            if pid not in self.ws.profiles:
+                return {"ok": False, "reason": "unknown_polis"}
+            old_r = float(self.ws.profiles[pid].params.tax_rate)
+            new_r = round(max(0.01, min(0.60, float(params.get("target_rate", old_r)))), 4)
+            self.ws.profiles[pid].params.tax_rate = new_r
+            ev = {
+                "type": "tax_rate_changed",
+                "polis_id": polis_id,
+                "old_rate": old_r,
+                "new_rate": new_r,
+                "reason": str(params.get("reason") or ""),
+            }
+            self.event_buffer.append(ev)
+            return {"ok": True, "result": ev}
+
         if action == "set_policy_rate":
             evt = self.policy_board.set_policy_rate(
                 polis_id,
@@ -416,3 +435,73 @@ class AgoraEmbeddedSession:
     def export_comms_for(self, polis_id: str, *, faction_name: str | None = None, limit_each: int = 10) -> dict[str, Any]:
         """按严格权限过滤导出指定玩家可见的世界公聊、阵营群、私密小群与私聊消息。"""
         return self.comms_hub.view_for(polis_id, faction_name=faction_name, limit_each=limit_each)
+
+    def export_tool_tooltips(self) -> dict[str, dict[str, Any]]:
+        """导出全部政策旋钮与金融工具的极简效果速查卡（供前端工具面板 `?` 悬浮说明）。"""
+        from .crisis_advisor import get_tool_help_catalog
+        return get_tool_help_catalog()
+
+    def get_crisis_advisories(
+        self,
+        polis_id: str,
+        *,
+        annual_cpi_inflation: float = 0.0,
+        grain_spot_price: float = 15.0,
+        bank_deposit_liabilities: float = 0.0,
+        bank_loans_outstanding: float = 0.0,
+        outstanding_debt: float = 0.0,
+        sovereign_rating: str = "AA",
+    ) -> dict[str, Any]:
+        """只读危机诊断：返回当前预警与零印钞组合方案（绝不修改世界状态，玩家可自由拒绝）。"""
+        return self.crisis_advisor.diagnose(
+            self.ws,
+            polis_id,
+            policy_board=self.policy_board,
+            annual_cpi_inflation=annual_cpi_inflation,
+            grain_spot_price=grain_spot_price,
+            bank_deposit_liabilities=bank_deposit_liabilities,
+            bank_loans_outstanding=bank_loans_outstanding,
+            outstanding_debt=outstanding_debt,
+            sovereign_rating=sovereign_rating,
+        )
+
+    def execute_advisory_package(
+        self,
+        polis_id: str,
+        package_id: str,
+        *,
+        annual_cpi_inflation: float = 0.0,
+        grain_spot_price: float = 15.0,
+        bank_deposit_liabilities: float = 0.0,
+        bank_loans_outstanding: float = 0.0,
+        outstanding_debt: float = 0.0,
+        sovereign_rating: str = "AA",
+    ) -> dict[str, Any]:
+        """玩家主动采纳某套危机顾问组合方案：按序提交其中的标准合法动作（100% 经由 submit_action 校验）。"""
+        diag = self.get_crisis_advisories(
+            polis_id,
+            annual_cpi_inflation=annual_cpi_inflation,
+            grain_spot_price=grain_spot_price,
+            bank_deposit_liabilities=bank_deposit_liabilities,
+            bank_loans_outstanding=bank_loans_outstanding,
+            outstanding_debt=outstanding_debt,
+            sovereign_rating=sovereign_rating,
+        )
+        target_pkg = None
+        for alert in diag["alerts"]:
+            for pkg in alert["packages"]:
+                if pkg["package_id"] == package_id:
+                    target_pkg = pkg
+                    break
+            if target_pkg is not None:
+                break
+        if target_pkg is None:
+            return {"ok": False, "reason": f"package_not_found:{package_id}"}
+
+        results = [self.submit_action(act) for act in target_pkg["actions"]]
+        return {
+            "ok": all(r.get("ok") for r in results),
+            "package_id": package_id,
+            "title": target_pkg["title"],
+            "action_results": results,
+        }

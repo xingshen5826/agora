@@ -561,6 +561,57 @@ def test_v2_zero_print_monetary_policy_transmission():
     assert ok, msg
 
 
+def test_v2_crisis_advisor_tooltips_and_non_invasive_execution():
+    from agora_engine.core.browser_json import AgoraEmbeddedSession
+    from agora_engine.core.bus import SettlementBus
+    from agora_engine.core.config import WorldConfig, build_world_from_config
+    from agora_engine.core.features import FeatureFlags
+
+    cfg = WorldConfig.load_json(Path("presets/world_12_balanced_v2.json"))
+    ws = build_world_from_config(cfg)
+    bus = SettlementBus(ws)
+    init_total_cash = sum(int(ws.cash_of(p)) for p in ws.profiles)
+
+    session = AgoraEmbeddedSession(ws=ws, bus=bus, features=FeatureFlags.full_dlc(), time_mode="continuous")
+
+    # 1) 验证全部工具面板极简效果速查卡（Tooltip）完整导出
+    tips = session.export_tool_tooltips()
+    for key in ("set_tax_rate", "set_policy_rate", "set_reserve_ratio", "buy_option", "open_cds", "declare_sovereign_default"):
+        assert key in tips
+        assert tips[key]["summary"] and tips[key]["cost_or_risk"]
+
+    # 2) 玩家自行把税率拉到 38%（跌入拉弗右侧），验证只读诊断不改变世界状态
+    r_tax = session.submit_action({"polis_id": "mil_iron", "action": "set_tax_rate", "params": {"target_rate": 0.38}})
+    assert r_tax["ok"] is True
+    diag_mil = session.get_crisis_advisories("mil_iron", outstanding_debt=8000.0, sovereign_rating="CCC")
+    assert diag_mil["has_crisis"] is True
+    alert_types = {a["crisis_type"] for a in diag_mil["alerts"]}
+    assert "laffer_overtax" in alert_types and "sovereign_debt_distress" in alert_types
+    # 诊断后若玩家选择拒绝（不调 execute），状态丝毫不变
+    assert ws.profiles["mil_iron"].params.tax_rate == 0.38
+
+    # 3) 玩家主动采纳“减税休养方案”，自动回调至 22%
+    exec_res = session.execute_advisory_package("mil_iron", "mil_iron:laffer_cut_to_optimal", outstanding_debt=8000.0, sovereign_rating="CCC")
+    assert exec_res["ok"] is True
+    assert ws.profiles["mil_iron"].params.tax_rate == 0.22
+
+    # 4) 金融城邦遭遇 35% 恶性通胀，采纳“鹰派紧缩组合”（加息+150bp + 升准至28%）
+    diag_fin = session.get_crisis_advisories("fin_crown", annual_cpi_inflation=0.35, grain_spot_price=24.0)
+    assert any(a["crisis_type"] == "inflation_spike" for a in diag_fin["alerts"])
+    exec_fin = session.execute_advisory_package(
+        "fin_crown", "fin_crown:inflation_hike_and_tighten", annual_cpi_inflation=0.35, grain_spot_price=24.0
+    )
+    assert exec_fin["ok"] is True
+    assert session.policy_board.stance_of("fin_crown").policy_rate_bps == 150
+    assert session.policy_board.stance_of("fin_crown").reserve_ratio == 0.28
+
+    # 全程零凭空印钞，100% 复式守恒
+    assert sum(int(ws.cash_of(p)) for p in ws.profiles) == init_total_cash
+    ok, msg = ws.verify_all_conservation()
+    assert ok, msg
+
+
+
 
 
 
