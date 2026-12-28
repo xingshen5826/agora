@@ -54,6 +54,7 @@ from agora_engine.core.comms import DiplomaticCommsHub
 from agora_engine.core.config import WorldConfig, build_world_from_config
 from agora_engine.core.diplomacy import MultilateralDiplomacyLedger
 from agora_engine.core.fiscal import collect_weekly_domestic_tax
+from agora_engine.core.monetary_policy import MonetaryPolicyBoard
 from agora_engine.core.metrics import compute_polis_metrics, compute_route_metrics
 from agora_engine.core.pricing import (
     compute_actuarial_war_insurance_premium,
@@ -230,6 +231,7 @@ async def run_llm_simulation(
     reparation_book = ReparationInstallmentBook(ws, bus)
     diplomacy_ledger = MultilateralDiplomacyLedger(polis_ids)
     comms_hub = DiplomaticCommsHub(polis_ids)
+    policy_board = MonetaryPolicyBoard(polis_ids)
     hedge_desk = BilateralWarHedgeDesk(ws, bus, diplomacy=diplomacy_ledger)
     recon_desk = ReconstructionTechDesk(ws, bus, diplomacy=diplomacy_ledger)
     restoration_office = ExileRestorationOffice(ws, bus, diplomacy=diplomacy_ledger)
@@ -388,6 +390,7 @@ async def run_llm_simulation(
         reparation_book = st["reparation_book"]
         diplomacy_ledger = st["diplomacy_ledger"]
         comms_hub = st["comms_hub"]
+        policy_board = st.get("policy_board") or MonetaryPolicyBoard(polis_ids)
         hedge_desk = st["hedge_desk"]
         recon_desk = st["recon_desk"]
         restoration_office = st["restoration_office"]
@@ -702,11 +705,14 @@ async def run_llm_simulation(
                     for ln in finance_dom.loans.values()
                     if str(ln.lender_id) == fid and ln.status in ("active", "defaulted")
                 )
+                st_f = policy_board.stance_of(fid)
                 bank_metrics_map[fid] = compute_bank_deposit_rate(
                     bank_available_cash=float(ws.available_cash_of(fid)),
                     bank_deposit_liabilities=float(dep_liab),
                     bank_loans_outstanding=float(loans_out),
                     annual_inflation_rate=ann_cpi_infl,
+                    policy_rate_offset=st_f.policy_rate_offset,
+                    reserve_ratio=st_f.reserve_ratio,
                 )
             avg_weekly_dep_rate = sum(bm.weekly_deposit_rate for bm in bank_metrics_map.values()) / max(1, len(bank_metrics_map))
 
@@ -1402,6 +1408,39 @@ async def run_llm_simulation(
                             sovereign_ratings_map[pid] = "D"
                             actions_log.append({"week": week, "actor": pid, "target": "creditors", "domain": "v21_default", "outcome": "executed", "amount": dev.total_cds_payout, "note": f"宣布主权主动违约(回收率{dev.recovery_ratio*100:.0f}%, 触发{dev.cds_triggered_count}单CDS赔付{dev.total_cds_payout})"})
 
+                    # 零印钞主动货币政策：金融城邦/货币当局可自主加息/降息或升准/降准
+                    mp_act = adv.get("monetary_policy")
+                    if isinstance(mp_act, dict):
+                        if "delta_bps" in mp_act or "target_bps" in mp_act:
+                            try:
+                                evt_r = policy_board.set_policy_rate(
+                                    pid,
+                                    delta_bps=int(mp_act["delta_bps"]) if mp_act.get("delta_bps") is not None else None,
+                                    target_bps=int(mp_act["target_bps"]) if mp_act.get("target_bps") is not None else None,
+                                    week=week,
+                                    reason=str(mp_act.get("reason") or ""),
+                                )
+                                actions_log.append({
+                                    "week": week, "polis": pid, "action": "set_policy_rate",
+                                    "detail": f"{evt_r.old_value:+.0f}bps -> {evt_r.new_value:+.0f}bps",
+                                })
+                            except (TypeError, ValueError):
+                                pass
+                        if "target_ratio" in mp_act and mp_act.get("target_ratio") is not None:
+                            try:
+                                evt_rr = policy_board.set_reserve_ratio(
+                                    pid,
+                                    target_ratio=float(mp_act["target_ratio"]),
+                                    week=week,
+                                    reason=str(mp_act.get("reason") or ""),
+                                )
+                                actions_log.append({
+                                    "week": week, "polis": pid, "action": "set_reserve_ratio",
+                                    "detail": f"{evt_rr.old_value*100:.1f}% -> {evt_rr.new_value*100:.1f}%",
+                                })
+                            except (TypeError, ValueError):
+                                pass
+
                     # v2.1 欧式大宗商品期权（Call 涨价封顶权 / Put 跌价托底险）
                     bopt = adv.get("buy_option")
                     if features.is_action_allowed("buy_option") and isinstance(bopt, dict):
@@ -1790,7 +1829,8 @@ async def run_llm_simulation(
                         ex_v = float(pf_i.facts.last_week_exports)
                         im_v = float(pf_i.facts.last_week_imports)
                         tb_r = (ex_v - im_v) / max(200.0, ex_v + im_v)
-                    dep_r = bank_metrics_map[iss].annual_deposit_rate if iss in bank_metrics_map else (avg_weekly_dep_rate * 52.0)
+                    base_dep_r = bank_metrics_map[iss].annual_deposit_rate if iss in bank_metrics_map else (avg_weekly_dep_rate * 52.0)
+                    dep_r = policy_board.effective_fx_interest_rate(iss, base_rate=base_dep_r) if iss not in bank_metrics_map else base_dep_r
                     fx_macro[c_code] = {
                         "inflation_rate": ann_cpi_infl,
                         "interest_rate": dep_r,
@@ -2003,6 +2043,7 @@ async def run_llm_simulation(
         "final_exchange_prices": exchange_prices,
         "diplomacy_messages_count": len(comms_rows),
         "comms_stats": comms_hub.summary_stats(),
+        "monetary_policy_snapshot": policy_board.snapshot(),
         "tech_rd_completed": len(tech_eng.ip_records),
         "opportunities_accepted": opp_accepted_count,
         "weather_history": weather_log,
@@ -2021,7 +2062,7 @@ async def run_llm_simulation(
             "bullion_pledged": bullion_pledged, "receipt_collateral": receipt_collateral,
             "futures_house": futures_house, "factoring_svc": factoring_svc, "talent_office": talent_office,
             "offtake_book": offtake_book, "reparation_book": reparation_book,
-            "diplomacy_ledger": diplomacy_ledger, "comms_hub": comms_hub,
+            "diplomacy_ledger": diplomacy_ledger, "comms_hub": comms_hub, "policy_board": policy_board,
             "hedge_desk": hedge_desk, "recon_desk": recon_desk, "restoration_office": restoration_office,
             "long_fwd_book": long_fwd_book, "cds_desk": cds_desk, "option_desk": option_desk,
             "fx_desk": fx_desk, "fx_init_rates": fx_init_rates, "bank_deposits": bank_deposits,

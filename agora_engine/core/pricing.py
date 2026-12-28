@@ -64,21 +64,25 @@ def compute_bank_deposit_rate(
     bank_deposit_liabilities: float,
     bank_loans_outstanding: float,
     annual_inflation_rate: float,
+    policy_rate_offset: float = 0.0,
+    reserve_ratio: float = 0.20,
 ) -> BankLiquidityMetrics:
-    """由银行存贷比（LDR）与宏观通胀率计算制度化存款利率及流动性覆盖率（LCR）。
+    """由银行存贷比（LDR）、宏观通胀率与主动货币政策（政策利率偏移 + 准备金率）计算存款利率及流动性覆盖率（LCR）。
 
-    公式：r_ann = r0 + kappa * max(0, LDR - 0.65) + phi_pi * max(0, pi_ann)
+    公式：r_ann = r0 + policy_rate_offset + kappa * max(0, LDR - 0.65) + phi_pi * max(0, pi_ann)
     """
     funding_base = max(1000.0, bank_available_cash + bank_deposit_liabilities)
     ldr = bank_loans_outstanding / funding_base
-    lcr = bank_available_cash / max(1.0, 0.30 * bank_deposit_liabilities) if bank_deposit_liabilities > 0 else 5.0
+    req_ratio = max(0.05, min(0.60, float(reserve_ratio)))
+    lcr_denom = max(1.0, max(0.30, req_ratio) * bank_deposit_liabilities)
+    lcr = bank_available_cash / lcr_denom if bank_deposit_liabilities > 0 else 5.0
 
-    r0 = 0.032  # 无风险基准年化 3.2%
+    r0 = 0.032 + float(policy_rate_offset)  # 无风险基准年化 3.2% + 主动政策利率偏移
     ldr_premium = 0.08 * max(0.0, ldr - 0.65)
     infl_premium = 0.25 * max(0.0, min(0.40, annual_inflation_rate))
     lcr_stress = 0.03 if lcr < 1.0 else 0.0
 
-    r_ann = max(0.02, min(0.16, r0 + ldr_premium + infl_premium + lcr_stress))
+    r_ann = max(0.005, min(0.28, r0 + ldr_premium + infl_premium + lcr_stress))
     r_week = r_ann / 52.0
     return BankLiquidityMetrics(
         ldr=round(ldr, 3),

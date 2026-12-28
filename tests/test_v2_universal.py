@@ -483,6 +483,85 @@ def test_v2_sensitivity_scanner_and_guardrails():
     assert eff_26 > eff_15 and eff_42 < eff_26, (eff_15, eff_26, eff_42)
 
 
+def test_v2_zero_print_monetary_policy_transmission():
+    from agora_engine.core.browser_json import AgoraEmbeddedSession
+    from agora_engine.core.bus import SettlementBus
+    from agora_engine.core.config import WorldConfig, build_world_from_config
+    from agora_engine.core.features import FeatureFlags
+    from agora_engine.core.fx import ExchangeRegime, MultiCurrencyFXDesk
+    from agora_engine.core.monetary_policy import MonetaryPolicyBoard
+    from agora_engine.core.pricing import compute_bank_deposit_rate
+
+    cfg = WorldConfig.load_json(Path("presets/world_12_balanced_v2.json"))
+    ws = build_world_from_config(cfg)
+    bus = SettlementBus(ws)
+    init_total_cash = sum(int(ws.cash_of(p)) for p in ws.profiles)
+
+    board = MonetaryPolicyBoard([str(p) for p in ws.profiles])
+
+    # 1) 加息 +200 bps：存款利率、放贷利率同步上行，零基础货币增发
+    m_before = compute_bank_deposit_rate(
+        bank_available_cash=5000.0,
+        bank_deposit_liabilities=4000.0,
+        bank_loans_outstanding=2000.0,
+        annual_inflation_rate=0.02,
+        policy_rate_offset=board.stance_of("fin_crown").policy_rate_offset,
+        reserve_ratio=board.stance_of("fin_crown").reserve_ratio,
+    )
+    board.set_policy_rate("fin_crown", delta_bps=200, week=3, reason="抗通胀加息200bp")
+    m_after = compute_bank_deposit_rate(
+        bank_available_cash=5000.0,
+        bank_deposit_liabilities=4000.0,
+        bank_loans_outstanding=2000.0,
+        annual_inflation_rate=0.02,
+        policy_rate_offset=board.stance_of("fin_crown").policy_rate_offset,
+        reserve_ratio=board.stance_of("fin_crown").reserve_ratio,
+    )
+    assert abs((m_after.annual_deposit_rate - m_before.annual_deposit_rate) - 0.02) < 1e-4
+    assert board.effective_lending_rate("fin_crown", 0.05) == 0.07
+
+    # 2) 升准 20% -> 40% 收缩可贷额度，降准 -> 10% 释放存量可贷额度（零印钞）
+    lend_20 = board.max_lendable_cash("fin_crown", available_cash=5000.0, deposit_liabilities=4000.0)
+    board.set_reserve_ratio("fin_crown", target_ratio=0.40, week=4, reason="收紧银根升准")
+    lend_40 = board.max_lendable_cash("fin_crown", available_cash=5000.0, deposit_liabilities=4000.0)
+    board.set_reserve_ratio("fin_crown", target_ratio=0.10, week=5, reason="缓解钱荒降准")
+    lend_10 = board.max_lendable_cash("fin_crown", available_cash=5000.0, deposit_liabilities=4000.0)
+    assert lend_40 < lend_20 < lend_10
+    assert (lend_40, lend_20, lend_10) == (3400.0, 4200.0, 4600.0)
+
+    # 3) 外汇 IRP 传导：加息方货币相对降息方货币升值
+    fx = MultiCurrencyFXDesk.load_file(Path("presets/currencies_v2_default.json"))
+    fx.currencies["CRN"].regime = ExchangeRegime.MACRO_FLOAT
+    fx.currencies["IRN"].regime = ExchangeRegime.MACRO_FLOAT
+    r_crn_0 = fx.currencies["CRN"].rate_to_base
+    r_irn_0 = fx.currencies["IRN"].rate_to_base
+    board.set_policy_rate("mil_iron", target_bps=-200, week=5, reason="降息刺激")
+    fx.update_weekly_rates(
+        macro_inputs={
+            "CRN": {"inflation_rate": 0.02, "interest_rate": board.effective_fx_interest_rate("fin_crown"), "trade_balance_ratio": 0.0},
+            "IRN": {"inflation_rate": 0.02, "interest_rate": board.effective_fx_interest_rate("mil_iron"), "trade_balance_ratio": 0.0},
+        },
+        base_inflation=0.02,
+        base_interest_rate=0.04,
+    )
+    assert fx.currencies["CRN"].rate_to_base > r_crn_0
+    assert fx.currencies["IRN"].rate_to_base < r_irn_0
+
+    # 4) 浏览器双向会话支持 set_policy_rate / set_reserve_ratio 且全图现金 100% 守恒
+    session = AgoraEmbeddedSession(ws=ws, bus=bus, features=FeatureFlags.full_dlc(), time_mode="continuous")
+    res1 = session.submit_action({"polis_id": "fin_crown", "action": "set_policy_rate", "params": {"delta_bps": 100}})
+    res2 = session.submit_action({"polis_id": "fin_crown", "action": "set_reserve_ratio", "params": {"target_ratio": 0.30}})
+    assert res1["ok"] and res2["ok"]
+    snap = session.export_snapshot()
+    assert snap["monetary_policy"]["stances"]["fin_crown"]["policy_rate_bps"] == 100
+    assert snap["monetary_policy"]["stances"]["fin_crown"]["reserve_ratio"] == 0.30
+
+    assert sum(int(ws.cash_of(p)) for p in ws.profiles) == init_total_cash
+    ok, msg = ws.verify_all_conservation()
+    assert ok, msg
+
+
+
 
 
 

@@ -167,6 +167,7 @@ class AgoraEmbeddedSession:
         human_players: list[str] | None = None,
     ) -> None:
         from .comms import DiplomaticCommsHub
+        from .monetary_policy import MonetaryPolicyBoard
         from .time_adapter import DualTimeController, TimeMode
 
         self.ws = ws
@@ -177,6 +178,7 @@ class AgoraEmbeddedSession:
         if self.catalog is not None:
             self.catalog.sync_to_world(self.ws)
         self.comms_hub = DiplomaticCommsHub([str(p) for p in self.ws.profiles.keys()])
+        self.policy_board = MonetaryPolicyBoard([str(p) for p in self.ws.profiles.keys()])
         self.time_ctrl = DualTimeController(
             ws.clock,
             mode=TimeMode(time_mode),
@@ -332,6 +334,29 @@ class AgoraEmbeddedSession:
             self.event_buffer.append(ev)
             return {"ok": True, "result": ev}
 
+        if action == "set_policy_rate":
+            evt = self.policy_board.set_policy_rate(
+                polis_id,
+                delta_bps=params.get("delta_bps"),
+                target_bps=params.get("target_bps"),
+                week=self.time_ctrl.current_week,
+                reason=str(params.get("reason") or ""),
+            )
+            ev = {"type": "monetary_policy_changed", **evt.to_dict()}
+            self.event_buffer.append(ev)
+            return {"ok": True, "result": ev}
+
+        if action == "set_reserve_ratio":
+            evt = self.policy_board.set_reserve_ratio(
+                polis_id,
+                target_ratio=float(params.get("target_ratio", 0.20)),
+                week=self.time_ctrl.current_week,
+                reason=str(params.get("reason") or ""),
+            )
+            ev = {"type": "monetary_policy_changed", **evt.to_dict()}
+            self.event_buffer.append(ev)
+            return {"ok": True, "result": ev}
+
         ev = {"type": "action_acknowledged", "polis_id": polis_id, "action": action, "params": params}
         self.event_buffer.append(ev)
         return {"ok": True, "result": ev}
@@ -385,6 +410,7 @@ class AgoraEmbeddedSession:
         bundle["time_status"] = self.time_ctrl.status_dict()
         bundle["queued_actions_count"] = len(self.queued_actions)
         bundle["comms_stats"] = self.comms_hub.summary_stats()
+        bundle["monetary_policy"] = self.policy_board.snapshot()
         return bundle
 
     def export_comms_for(self, polis_id: str, *, faction_name: str | None = None, limit_each: int = 10) -> dict[str, Any]:

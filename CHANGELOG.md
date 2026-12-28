@@ -8,6 +8,7 @@
 ## [v2.1.1] - 2026-12-28
 ### 新增（Added）
 - **零费用参数敏感性扫描与安全边界探测器（`agora_engine/core/sensitivity.py`）**：支持 OAT 单因素扰动弹性矩阵、龙卷风排行榜、通配符批量缩放（如 `initial_polises.*.tax_rate`）及安全运行区间探测，一键输出 JSON 与 Markdown 体检报告。
+- **零印钞主动货币政策旋钮（`agora_engine/core/monetary_policy.py`）**：新增基准政策利率偏移（`set_policy_rate`，-300~+800 bps）与法定存款准备金率（`set_reserve_ratio`，5%~60%），零资金创设、100% 复式守恒，同步传导至银行存款利率、对外贷款利率、可贷准备金上限、外汇 IRP 利率平价及浏览器 JSON 会话协议。
 - **财政拉弗曲线与地图运费接回（`agora_engine/core/fiscal.py`、`run_llm_12polis.py`）**：引入 `laffer_compliance_factor` 体现过度征税反噬税基的真实经济规律（绝不后台凭空注资托底），并将 `trade_and_war.default_freight_per_unit` 正式接回不对称地图运费缩放。
 - **标准 Python 包化（`pyproject.toml` + `agora_engine/__version__.py`）**：支持一行命令 `pip install --upgrade git+https://github.com/xingshen5826/agora.git` 增量更新，或通过 `@v2.1.1` 锁定/回滚任意历史版本，核心仍保持 100% 零第三方依赖。
 - **内置零依赖一键更新器（`agora_updater.py` + `更新Agora.bat`）**：提供图形窗口与命令行双模式，支持联网检查 GitHub 最新版 / 离线 ZIP 安全导入、升级前自动备份到 `.backup/`、严格跳过 `.env` 与 `custom/` 目录、一键回滚与升级后内核自检。
