@@ -5,6 +5,16 @@
 
 ---
 
+## [v2.1.3] - 2026-12-29
+### 新增（Added）
+- **零印钞转移支付与多层级政体纳贡/拨款模块（`agora_engine/core/transfers.py`）**：原生支持“公国都城 + 下属城镇”多层级隶属关系（`set_parent`、`realm_consolidated_summary`）、一次性与周期性非税收转移支付（下属城镇向都城按固定额/可用现金比例/实物定期纳贡 `tribute`，都城向边疆军镇或灾区拨款补贴 `fiscal_grant` / `defense_subsidy` / `disaster_relief`）、发送方保命现金底线与拖欠账本（`arrears`）。全程 100% 走 `SettlementBus` 守恒划转，零凭空印钞。
+- **浏览器双向会话接入（`agora_engine/core/browser_json.py`）**：新增 `set_realm_parent`、`transfer_payment`、`create_standing_transfer` 三条 JSON 指令与 `get_realm_summary(capital_id)` 公国合并财务视图；回合制 `advance_turn()` 自动结算周期性纳贡与拨款。
+
+### 破坏性变更（Breaking Changes）
+- **无**（100% 向后兼容 `v2.1.2` / `v2.1.1` / `v2.0.0`）。
+
+---
+
 ## [v2.1.2] - 2026-12-29
 ### 新增与优化（Added & Improved）
 - **配方原生支持实物 + 现金 + 人口 + 副产物 + 指定用地原子结算（`agora_engine/core/catalog.py`）**：`ProductRecipe` 新增 `cash_input`、`cash_output`、`extra_outputs`、`population_cost`、`land_type`；`execute_recipe_production` 新增 `strict_batch_count=True` 全有或全无原子拦截模式，募兵/建房超支直接在内核单批次拦截，零扣款、零脏数据。

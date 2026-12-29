@@ -790,6 +790,95 @@ def test_v2_recipe_cash_atomic_and_multi_unit_upkeep():
     assert ok, msg
 
 
+def test_v2_transfer_payments_tribute_and_duchy_hierarchy():
+    from agora_engine.core.browser_json import AgoraEmbeddedSession
+    from agora_engine.core.bus import SettlementBus
+    from agora_engine.core.config import WorldConfig, build_world_from_config
+    from agora_engine.core.features import FeatureFlags
+
+    cfg = WorldConfig.load_json(Path("presets/world_12_balanced_v2.json"))
+    ws = build_world_from_config(cfg)
+    bus = SettlementBus(ws)
+    init_total_cash = sum(int(ws.cash_of(p)) for p in ws.profiles)
+    init_total_grain = sum(float(ws.available_asset_of(p, "grain")) for p in ws.profiles)
+
+    session = AgoraEmbeddedSession(
+        ws=ws,
+        bus=bus,
+        features=FeatureFlags.full_dlc(),
+        time_mode="turn_based",
+        human_players=["fin_crown"],
+    )
+
+    # 1) 声明多层级公国结构：agr_north(农镇) 与 mil_iron(边疆军镇) 隶属于都城 fin_crown
+    assert session.submit_action({"polis_id": "agr_north", "action": "set_realm_parent", "params": {"parent_id": "fin_crown"}})["ok"]
+    assert session.submit_action({"polis_id": "mil_iron", "action": "set_realm_parent", "params": {"parent_id": "fin_crown"}})["ok"]
+
+    # 2) 自下而上定期纳贡：农镇每周上缴 10% 可用现金 + 20 单位粮食给都城（保底留存 500 金）
+    assert session.submit_action({
+        "polis_id": "agr_north",
+        "action": "create_standing_transfer",
+        "params": {
+            "rule_id": "tribute_agr_to_cap",
+            "kind": "tribute",
+            "to_id": "fin_crown",
+            "cash_share_of_available": 0.10,
+            "asset_transfers": {"grain": 20.0},
+            "min_sender_cash_reserve": 500.0,
+            "start_week": 1,
+            "memo": "公国农镇周度纳贡",
+        },
+    })["ok"]
+
+    # 3) 自上而下财政转移支付：都城向边疆军镇拨付 400 金专项军饷
+    assert session.submit_action({
+        "polis_id": "fin_crown",
+        "action": "transfer_payment",
+        "params": {
+            "to_id": "mil_iron",
+            "cash_amount": 400.0,
+            "kind": "defense_subsidy",
+            "memo": "边疆军镇军饷拨款",
+        },
+    })["ok"]
+
+    agr_cash_0 = int(ws.cash_of("agr_north"))
+    agr_grain_0 = float(ws.available_asset_of("agr_north", "grain"))
+    mil_cash_0 = int(ws.cash_of("mil_iron"))
+
+    # 4) 回合推进：一次性拨款 + 第 1 周定期纳贡自动结算
+    step = session.mark_player_ready("fin_crown")
+    assert step["step_report"]["advanced"] is True
+    assert int(ws.cash_of("mil_iron")) == mil_cash_0 + 400
+    assert int(ws.cash_of("agr_north")) < agr_cash_0
+    assert float(ws.available_asset_of("agr_north", "grain")) == agr_grain_0 - 20.0
+
+    # 5) 验证拖欠保护（绝不扣穿保命现金底线，差额记入拖欠账本）
+    rec_arrear = session.transfer_book.execute_transfer(
+        from_id="agr_north",
+        to_id="fin_crown",
+        cash_amount=999999.0,
+        kind="tribute",
+        week=1,
+        min_sender_cash_reserve=500.0,
+        allow_partial=True,
+    )
+    assert int(ws.cash_of("agr_north")) == 500
+    assert rec_arrear.cash_shortfall > 0
+
+    # 6) 公国合并视图 + 全图现金与粮食 100% 守恒（零凭空印钞）
+    realm = session.get_realm_summary("fin_crown")
+    assert set(realm["members"]) == {"fin_crown", "agr_north", "mil_iron"}
+    assert realm["net_cash_transfer_by_member"]["mil_iron"] == 400.0
+    assert realm["net_cash_transfer_by_member"]["agr_north"] < 0
+    assert sum(int(ws.cash_of(p)) for p in ws.profiles) == init_total_cash
+    assert abs(sum(float(ws.available_asset_of(p, "grain")) for p in ws.profiles) - init_total_grain) < 1e-6
+
+    ok, msg = ws.verify_all_conservation()
+    assert ok, msg
+
+
+
 
 
 

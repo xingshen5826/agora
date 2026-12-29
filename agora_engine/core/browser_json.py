@@ -170,6 +170,7 @@ class AgoraEmbeddedSession:
         from .crisis_advisor import CrisisAdvisor
         from .monetary_policy import MonetaryPolicyBoard
         from .time_adapter import DualTimeController, TimeMode
+        from .transfers import TransferPaymentBook
 
         self.ws = ws
         self.bus = bus
@@ -181,6 +182,7 @@ class AgoraEmbeddedSession:
         self.comms_hub = DiplomaticCommsHub([str(p) for p in self.ws.profiles.keys()])
         self.policy_board = MonetaryPolicyBoard([str(p) for p in self.ws.profiles.keys()])
         self.crisis_advisor = CrisisAdvisor()
+        self.transfer_book = TransferPaymentBook(self.ws, self.bus)
         self.time_ctrl = DualTimeController(
             ws.clock,
             mode=TimeMode(time_mode),
@@ -376,6 +378,51 @@ class AgoraEmbeddedSession:
             self.event_buffer.append(ev)
             return {"ok": True, "result": ev}
 
+        if action == "set_realm_parent":
+            parent_id = params.get("parent_id")
+            self.transfer_book.set_parent(polis_id, str(parent_id) if parent_id else None)
+            ev = {"type": "realm_hierarchy_changed", "child_id": polis_id, "parent_id": parent_id}
+            self.event_buffer.append(ev)
+            return {"ok": True, "result": ev}
+
+        if action == "transfer_payment":
+            rec = self.transfer_book.execute_transfer(
+                from_id=polis_id,
+                to_id=str(params.get("to_id") or ""),
+                cash_amount=float(params.get("cash_amount", 0.0)),
+                assets=params.get("assets"),
+                kind=str(params.get("kind") or "general"),
+                week=self.time_ctrl.current_week,
+                min_sender_cash_reserve=float(params.get("min_sender_cash_reserve", 0.0)),
+                allow_partial=bool(params.get("allow_partial", True)),
+                memo=str(params.get("memo") or ""),
+            )
+            ev = {"type": "transfer_payment", **rec.to_dict()}
+            self.event_buffer.append(ev)
+            return {"ok": True, "result": ev}
+
+        if action == "create_standing_transfer":
+            from .transfers import StandingTransferRule, TransferKind
+
+            rid = str(params.get("rule_id") or self._next_tx("rule"))
+            rule = StandingTransferRule(
+                rule_id=rid,
+                kind=TransferKind(str(params.get("kind") or "tribute")),
+                from_id=polis_id,
+                to_id=str(params.get("to_id") or ""),
+                fixed_cash_per_week=float(params.get("fixed_cash_per_week", 0.0)),
+                cash_share_of_available=float(params.get("cash_share_of_available", 0.0)),
+                asset_transfers={str(k): float(v) for k, v in (params.get("asset_transfers") or {}).items()},
+                min_sender_cash_reserve=float(params.get("min_sender_cash_reserve", 0.0)),
+                start_week=int(params.get("start_week", self.time_ctrl.current_week + 1)),
+                end_week=int(params["end_week"]) if params.get("end_week") is not None else None,
+                memo=str(params.get("memo") or ""),
+            )
+            self.transfer_book.add_standing_rule(rule)
+            ev = {"type": "standing_transfer_created", **rule.to_dict()}
+            self.event_buffer.append(ev)
+            return {"ok": True, "result": ev}
+
         ev = {"type": "action_acknowledged", "polis_id": polis_id, "action": action, "params": params}
         self.event_buffer.append(ev)
         return {"ok": True, "result": ev}
@@ -396,6 +443,9 @@ class AgoraEmbeddedSession:
 
         executed = [self._execute_single_action(a) for a in self.queued_actions]
         self.queued_actions.clear()
+        settled_transfers = self.transfer_book.settle_weekly(week=rep.current_week)
+        for tr in settled_transfers:
+            self.event_buffer.append({"type": "standing_transfer_settled", **tr.to_dict()})
         ok, msg = self.ws.verify_all_conservation()
         ev = {
             "type": "turn_advanced",
@@ -430,7 +480,12 @@ class AgoraEmbeddedSession:
         bundle["queued_actions_count"] = len(self.queued_actions)
         bundle["comms_stats"] = self.comms_hub.summary_stats()
         bundle["monetary_policy"] = self.policy_board.snapshot()
+        bundle["transfers"] = self.transfer_book.snapshot()
         return bundle
+
+    def get_realm_summary(self, capital_id: str) -> dict[str, Any]:
+        """汇总某公国/联邦（都城 + 全部下属城镇）的合并财政、人口、兵力与内部净转移流向。"""
+        return self.transfer_book.realm_consolidated_summary(capital_id)
 
     def export_comms_for(self, polis_id: str, *, faction_name: str | None = None, limit_each: int = 10) -> dict[str, Any]:
         """按严格权限过滤导出指定玩家可见的世界公聊、阵营群、私密小群与私聊消息。"""
