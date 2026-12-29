@@ -413,6 +413,7 @@ class AgoraEmbeddedSession:
                 fixed_cash_per_week=float(params.get("fixed_cash_per_week", 0.0)),
                 cash_share_of_available=float(params.get("cash_share_of_available", 0.0)),
                 asset_transfers={str(k): float(v) for k, v in (params.get("asset_transfers") or {}).items()},
+                asset_share_of_available={str(k): float(v) for k, v in (params.get("asset_share_of_available") or {}).items()},
                 min_sender_cash_reserve=float(params.get("min_sender_cash_reserve", 0.0)),
                 start_week=int(params.get("start_week", self.time_ctrl.current_week + 1)),
                 end_week=int(params["end_week"]) if params.get("end_week") is not None else None,

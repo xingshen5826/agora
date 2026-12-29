@@ -5,6 +5,21 @@
 
 ---
 
+## [v2.1.5] - 2026-12-30
+### 新增与研究（Added & Research）
+- **城邦规模（N）适应性边界与 12 国角色配比压测框架（`agora_engine/core/scaling_benchmark.py` + `docs/城邦规模与角色配比指南.md`）**：完成 2 ~ 48 国（13 档位）与 12 国 6 种角色配比的 52 周实证压测，界定黄金甜点区（10–16 国）、单极垄断警戒区（5–9 国）、超大规模分层区（25+ 国）及 12 国三条结构红线。
+- **多兵种全链路闭环（`world_state.py`、`metrics.py`、`military.py`）**：
+  - `UnitTypeSpec` 新增可选实物维护 `upkeep_inputs: dict[str, float]`（军粮/饲草/弹药），`MilitaryService.pay_weekly_upkeep()` 同批次原子扣除金饷 + 实物并记录缺口 `assets_shortfall`；
+  - 新增 `MilitaryService.recruit_unit(..., strict=True)` 一键原子募兵（扣钱+实物+人口+兵营容量，超支整笔拦截）；
+  - `metrics.py` 的 `instant_combat_power` / `estimated_weekly_army_upkeep` 及 `resolve_war` 战损扣减（`apply_casualties`）全面贯通多兵种 `unit_roster`，杜绝兵力与编成脱节。
+- **分成制实物纳贡（`agora_engine/core/transfers.py`、`browser_json.py`）**：`StandingTransferRule` 新增 `asset_share_of_available`，支持下属城镇按库存比例动态上缴实物贡赋。
+- **核心设计哲学写入首页（`README.md`）**：正式确立“现实中没有的，引擎里绝不造（反保姆主义 + 透明内阁赋能）”第一公理。
+
+### 破坏性变更（Breaking Changes）
+- **无**（100% 向后兼容 `v2.1.0` ~ `v2.1.4`）。
+
+---
+
 ## [v2.1.4] - 2026-12-29
 ### 修复（Fixed）
 - **更新器白名单补全（`agora_updater.py`）**：将新增的 `tools/` 开发者工具目录纳入安全升级白名单 `ALLOWED_DIRS`，后续一键升级将自动同步 `tools/llm_cost_saver/` 等工具包。

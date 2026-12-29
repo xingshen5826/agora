@@ -170,6 +170,22 @@ class UpkeepReport:
     shortfall_gold: Gold
     settlement: SettlementResult
     breakdown: dict[str, float] = field(default_factory=dict)
+    assets_due: dict[str, float] = field(default_factory=dict)
+    assets_paid: dict[str, float] = field(default_factory=dict)
+    assets_shortfall: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class UnitRecruitmentReport:
+    polis_id: PolisId
+    unit_id: str
+    requested: int
+    recruited: int
+    cash_spent: Gold
+    inputs_consumed: dict[str, float]
+    limiting_factor: str  # "ok" | "barracks" | "population" | "cash" | "input:<asset>" | "unknown_unit"
+    new_unit_count: int
+    total_troops: int
 
 
 @dataclass(frozen=True)
@@ -466,16 +482,41 @@ class MilitaryService:
         paid = to_gold(min(int(due), max(0, avail_cash)))
         shortfall = to_gold(max(0, int(due) - int(paid)))
 
+        assets_due = p.upkeep_asset_breakdown(weeks=weeks)
+        assets_paid: dict[str, float] = {}
+        assets_shortfall: dict[str, float] = {}
+
+        base_tx = tx_id or self._next_tx(f"upkeep:{pid}")
         effects: list[Effect] = []
         if int(paid) > 0:
             effects.append(
                 SystemCashEffect(
-                    tx_id=tx_id or self._next_tx(f"upkeep:{pid}"),
+                    tx_id=base_tx,
                     polis_id=pid,
                     delta=-int(paid),
                     reason=f"军队维持费（{p.troops} 兵，分档 {len(breakdown)} 类 × {weeks:g} 周）",
                 )
             )
+        for aid, req_q in assets_due.items():
+            if req_q <= 0:
+                continue
+            avail_q = max(0.0, float(self.state.available_asset_of(pid, aid)))
+            pay_q = round(min(req_q, avail_q), 4)
+            sf_q = round(max(0.0, req_q - pay_q), 4)
+            if pay_q > 0:
+                assets_paid[aid] = pay_q
+                effects.append(
+                    ProduceOrConsumeEffect(
+                        tx_id=f"{base_tx}:asset:{aid}",
+                        polis_id=pid,
+                        asset_id=AssetId(aid),
+                        delta=-pay_q,
+                        reason=f"军队实物维护（{aid} x{pay_q}，{weeks:g} 周）",
+                    )
+                )
+            if sf_q > 0:
+                assets_shortfall[aid] = sf_q
+
         res = self.bus.apply_effects(effects)
         return UpkeepReport(
             polis_id=pid,
@@ -485,6 +526,108 @@ class MilitaryService:
             shortfall_gold=shortfall,
             settlement=res,
             breakdown=breakdown,
+            assets_due=assets_due,
+            assets_paid=assets_paid,
+            assets_shortfall=assets_shortfall,
+        )
+
+    def recruit_unit(
+        self,
+        polis_id: PolisId | str,
+        unit_id: str,
+        count: int,
+        *,
+        strict: bool = True,
+        tx_prefix: str | None = None,
+    ) -> UnitRecruitmentReport:
+        """按 UnitTypeSpec 原生一键原子募兵（同时校验并扣减金饷 + 实物装备/马匹 + 人口 + 兵营容量）。
+
+        strict=True 时任一项不足直接整笔拦截、零扣减，防止战时补员超支。
+        """
+        pid = PolisId(str(polis_id))
+        prof = self.state.profiles[pid]
+        p = prof.params
+        spec = p.unit_specs.get(str(unit_id))
+        if spec is None or count <= 0:
+            return UnitRecruitmentReport(
+                pid, str(unit_id), int(count), 0, Gold(0), {}, "unknown_unit" if spec is None else "ok",
+                int(p.unit_roster.get(str(unit_id), 0)), p.troops
+            )
+
+        want = int(count)
+        max_n = want
+        limiting = "ok"
+
+        # 1) 兵营容量
+        free_barracks = max(0, self.barracks_capacity(pid) - (p.troops + p.troops_in_training))
+        if free_barracks < max_n:
+            max_n = free_barracks
+            limiting = "barracks"
+
+        # 2) 可征召普通人口
+        free_pop = max(0, prof.population.ordinary_population - (p.troops + p.troops_in_training))
+        if free_pop < max_n:
+            max_n = free_pop
+            limiting = "population"
+
+        # 3) 现金成本（乘以本城邦 arms_cost_multiplier）
+        unit_cash = max(0.0, spec.recruit_cash_cost * p.arms_cost_multiplier)
+        if unit_cash > 0:
+            avail_cash = max(0.0, float(self.state.available_cash_of(pid)))
+            cash_cap = int(avail_cash // unit_cash)
+            if cash_cap < max_n:
+                max_n = cash_cap
+                limiting = "cash"
+
+        # 4) 实物装备/坐骑投入
+        for aid, per_u in spec.recruit_inputs.items():
+            if per_u <= 0:
+                continue
+            avail_q = max(0.0, float(self.state.available_asset_of(pid, aid)))
+            cap = int(avail_q // per_u)
+            if cap < max_n:
+                max_n = cap
+                limiting = f"input:{aid}"
+
+        if max_n <= 0 or (strict and max_n < want):
+            return UnitRecruitmentReport(
+                pid, spec.unit_id, want, 0, Gold(0), {}, limiting,
+                int(p.unit_roster.get(spec.unit_id, 0)), p.troops
+            )
+
+        base_tx = tx_prefix or self._next_tx(f"recunit:{pid}:{spec.unit_id}")
+        effects: list[Effect] = []
+        cash_spent = to_gold(unit_cash * max_n)
+        if int(cash_spent) > 0:
+            effects.append(
+                SystemCashEffect(
+                    tx_id=f"{base_tx}:cash",
+                    polis_id=pid,
+                    delta=-int(cash_spent),
+                    reason=f"多兵种募兵[{spec.display_name}] x{max_n}",
+                )
+            )
+        consumed: dict[str, float] = {}
+        for aid, per_u in spec.recruit_inputs.items():
+            if per_u <= 0:
+                continue
+            used = round(per_u * max_n, 4)
+            consumed[aid] = used
+            effects.append(
+                ProduceOrConsumeEffect(
+                    tx_id=f"{base_tx}:in:{aid}",
+                    polis_id=pid,
+                    asset_id=AssetId(aid),
+                    delta=-used,
+                    reason=f"多兵种募兵[{spec.display_name}] 消耗 {aid}x{used}",
+                )
+            )
+        if effects:
+            self.bus.apply_effects(effects)
+
+        new_cnt = p.adjust_unit_count(spec.unit_id, max_n)
+        return UnitRecruitmentReport(
+            pid, spec.unit_id, want, max_n, cash_spent, consumed, limiting, new_cnt, p.troops
         )
 
     # ------------------------------------------------------------------
@@ -1258,9 +1401,9 @@ class MilitaryService:
 
         war_settlement = self.bus.apply_effects(effects)
 
-        # 更新双方兵力、人口、设施完好度与 FactualHistoryCounters
-        a_prof.params.troops = max(0, a_prof.params.troops - a_casualties)
-        d_prof.params.troops = max(0, d_prof.params.troops - d_casualties)
+        # 更新双方兵力（多兵种自动按 attrition_mult 同步扣减 unit_roster）、人口、设施完好度与 FactualHistoryCounters
+        a_prof.params.apply_casualties(a_casualties)
+        d_prof.params.apply_casualties(d_casualties)
         a_prof.population.population = max(a_prof.population.talent, a_prof.population.population - a_casualties)
         d_prof.population.population = max(d_prof.population.talent, d_prof.population.population - d_casualties)
 

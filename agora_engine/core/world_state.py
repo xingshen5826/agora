@@ -81,6 +81,7 @@ class UnitTypeSpec:
     unit_id: str
     display_name: str
     upkeep_per_week: float = 0.1
+    upkeep_inputs: dict[str, float] = field(default_factory=dict)  # 每兵每周实物维护（如 {"grain": 0.05, "forage": 0.02}）
     combat_power: float = 1.0
     recruit_cash_cost: float = 0.0
     recruit_inputs: dict[str, float] = field(default_factory=dict)
@@ -92,6 +93,7 @@ class UnitTypeSpec:
             unit_id=str(data["unit_id"]),
             display_name=str(data.get("display_name", data["unit_id"])),
             upkeep_per_week=float(data.get("upkeep_per_week", 0.1)),
+            upkeep_inputs={str(k): float(v) for k, v in (data.get("upkeep_inputs") or {}).items()},
             combat_power=float(data.get("combat_power", 1.0)),
             recruit_cash_cost=float(data.get("recruit_cash_cost", 0.0)),
             recruit_inputs={str(k): float(v) for k, v in (data.get("recruit_inputs") or {}).items()},
@@ -183,6 +185,72 @@ class DomainParams:
     def total_weekly_upkeep(self, weeks: float = 1.0) -> float:
         """统一周维持费计算：多兵种编成自动按分档加总，单兵种自动回退 troops * upkeep_per_troop_week。"""
         return round(sum(self.upkeep_breakdown(weeks=weeks).values()), 4)
+
+    def upkeep_asset_breakdown(self, weeks: float = 1.0) -> dict[str, float]:
+        """汇总全军每周实物维护消耗（例如军粮/饲草/弹药）；未配置 upkeep_inputs 时返回空字典。"""
+        if not self.unit_roster or weeks <= 0:
+            return {}
+        totals: dict[str, float] = {}
+        for uid, cnt in self.unit_roster.items():
+            if cnt <= 0:
+                continue
+            spec = self.unit_specs.get(uid)
+            if spec is None or not spec.upkeep_inputs:
+                continue
+            for aid, per_unit in spec.upkeep_inputs.items():
+                if per_unit > 0:
+                    totals[aid] = round(totals.get(aid, 0.0) + cnt * per_unit * weeks, 4)
+        return totals
+
+    def apply_casualties(self, total_casualties: int) -> dict[str, int]:
+        """按各兵种人数 × attrition_mult 加权分摊战损到 unit_roster 并同步更新 troops，防止多兵种脱节。"""
+        loss_req = max(0, min(self.troops, int(total_casualties)))
+        if loss_req <= 0:
+            return {}
+        if not self.unit_roster:
+            self.troops = max(0, self.troops - loss_req)
+            return {"default": loss_req}
+
+        weights: dict[str, float] = {}
+        for uid, cnt in self.unit_roster.items():
+            if cnt <= 0:
+                continue
+            spec = self.unit_specs.get(uid)
+            mult = max(0.05, spec.attrition_mult) if spec is not None else 1.0
+            weights[uid] = cnt * mult
+        total_w = sum(weights.values())
+        if total_w <= 0:
+            self.troops = max(0, self.troops - loss_req)
+            return {}
+
+        losses: dict[str, int] = {}
+        assigned = 0
+        ordered = sorted(weights.keys(), key=lambda u: weights[u], reverse=True)
+        for uid in ordered:
+            share = int(round(loss_req * (weights[uid] / total_w)))
+            take = min(self.unit_roster[uid], max(0, share), loss_req - assigned)
+            if take > 0:
+                losses[uid] = take
+                assigned += take
+        # 补齐四舍五入残差
+        rem = loss_req - assigned
+        for uid in ordered:
+            if rem <= 0:
+                break
+            left = self.unit_roster[uid] - losses.get(uid, 0)
+            if left > 0:
+                add = min(left, rem)
+                losses[uid] = losses.get(uid, 0) + add
+                rem -= add
+
+        for uid, lost in losses.items():
+            new_cnt = self.unit_roster[uid] - lost
+            if new_cnt <= 0:
+                self.unit_roster.pop(uid, None)
+            else:
+                self.unit_roster[uid] = new_cnt
+        self.troops = sum(self.unit_roster.values())
+        return losses
 
     def total_combat_power(self) -> float:
         """统一总战力计算：多兵种编成自动按各兵种 combat_power 加总，单兵种回退标量。"""

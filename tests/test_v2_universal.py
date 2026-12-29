@@ -881,6 +881,106 @@ def test_v2_transfer_payments_tribute_and_duchy_hierarchy():
     assert ok, msg
 
 
+def test_v2_multi_unit_asset_upkeep_recruit_and_war_casualties():
+    from agora_engine.core.bus import ProduceOrConsumeEffect, SettlementBus
+    from agora_engine.core.config import WorldConfig, build_world_from_config
+    from agora_engine.core.metrics import compute_polis_metrics
+    from agora_engine.core.schema import AssetId, PolisId
+    from agora_engine.core.transfers import StandingTransferRule, TransferKind, TransferPaymentBook
+    from agora_engine.core.world_state import UnitTypeSpec
+    from agora_engine.domains.military import MilitaryService
+
+    cfg = WorldConfig.load_json(Path("presets/world_12_balanced_v2.json"))
+    ws = build_world_from_config(cfg)
+    bus = SettlementBus(ws)
+    mil = MilitaryService(ws, bus)
+
+    pid = PolisId("mil_iron")
+    params = ws.profiles[pid].params
+    # 清零初始单标量兵力，改用多兵种规格（含实物军粮维护 upkeep_inputs 与募兵投入 recruit_inputs）
+    params.troops = 0
+    params.register_unit_spec(
+        UnitTypeSpec(
+            "shield", "盾兵", upkeep_per_week=0.3, upkeep_inputs={"grain": 0.1},
+            combat_power=1.4, recruit_cash_cost=5.0, recruit_inputs={"grain": 1.0}, attrition_mult=0.6
+        )
+    )
+    params.register_unit_spec(
+        UnitTypeSpec(
+            "cavalry", "骑兵", upkeep_per_week=0.8, upkeep_inputs={"grain": 0.2},
+            combat_power=2.6, recruit_cash_cost=20.0, recruit_inputs={"grain": 2.0}, attrition_mult=1.5
+        )
+    )
+    bus.apply_effects([ProduceOrConsumeEffect(tx_id="seed_mil_g", polis_id=pid, asset_id=AssetId("grain"), delta=200.0, reason="seed")])
+
+    # 1) 原生多兵种一键募兵 + 超支严格拦截
+    r_sh = mil.recruit_unit("mil_iron", "shield", 50, strict=True)
+    r_cv = mil.recruit_unit("mil_iron", "cavalry", 20, strict=True)
+    assert r_sh.recruited == 50 and r_cv.recruited == 20 and params.troops == 70
+    # 故意请求超额骑兵 -> 严格模式直接拦截、零扣减
+    cash_before_ov = int(ws.available_cash_of(pid))
+    r_ov = mil.recruit_unit("mil_iron", "cavalry", 500, strict=True)
+    assert r_ov.recruited == 0 and r_ov.limiting_factor in ("barracks", "cash", "input:grain")
+    assert int(ws.available_cash_of(pid)) == cash_before_ov
+
+    # 2) metrics.py 自动使用多兵种总战力与总维护费
+    m = compute_polis_metrics(ws, pid, cfg)
+    assert abs(m.instant_combat_power - (50 * 1.4 + 20 * 2.6)) < 1e-2
+    assert abs(m.estimated_weekly_army_upkeep - (50 * 0.3 + 20 * 0.8)) < 1e-2
+
+    # 3) pay_weekly_upkeep 同批次同步扣金饷 + 实物军粮（50*0.1 + 20*0.2 = 9.0 粮）
+    grain_before = float(ws.available_asset_of(pid, "grain"))
+    rep = mil.pay_weekly_upkeep("mil_iron", weeks=1.0)
+    assert int(rep.due_gold) == 31 and int(rep.paid_gold) == 31
+    assert rep.assets_due == {"grain": 9.0} and rep.assets_paid == {"grain": 9.0} and not rep.assets_shortfall
+    assert abs(float(ws.available_asset_of(pid, "grain")) - (grain_before - 9.0)) < 1e-4
+
+    # 4) resolve_war 战损自动同步扣减 unit_roster，杜绝 troops 与 unit_roster 撕裂
+    mil.resolve_war("mil_iron", "agr_north", duration_weeks=2.0, intensity=1.0)
+    assert params.troops == sum(params.unit_roster.values())
+
+    # 5) 分成制实物纳贡（按库存比例 10% 上缴粮食）
+    tbook = TransferPaymentBook(ws, bus)
+    tbook.add_standing_rule(
+        StandingTransferRule(
+            rule_id="share_grain",
+            kind=TransferKind.TRIBUTE,
+            from_id="agr_north",
+            to_id="fin_crown",
+            asset_share_of_available={"grain": 0.10},
+            start_week=1,
+        )
+    )
+    agr_g0 = float(ws.available_asset_of("agr_north", "grain"))
+    fin_g0 = float(ws.available_asset_of("fin_crown", "grain"))
+    recs = tbook.settle_weekly(week=1)
+    expected_g = round(agr_g0 * 0.10, 4)
+    assert len(recs) == 1 and abs(recs[0].assets_paid.get("grain", 0.0) - expected_g) < 1e-3
+    assert abs(float(ws.available_asset_of("fin_crown", "grain")) - (fin_g0 + expected_g)) < 1e-3
+
+    ok, msg = ws.verify_all_conservation()
+    assert ok, msg
+
+
+def test_v2_scaling_benchmark_and_role_mix_study():
+    from agora_engine.core.scaling_benchmark import (
+        allocate_roles_for_n,
+        render_study_markdown,
+        run_full_scaling_and_mix_study,
+    )
+
+    assert sum(allocate_roles_for_n(12).values()) == 12
+    assert sum(allocate_roles_for_n(20).values()) == 20
+    study = run_full_scaling_and_mix_study(weeks=12, n_grid=(3, 12, 20))
+    by_n = {r["n_polises"]: r for r in study["scale_sweep"]}
+    assert by_n[3]["fit_grade"] == "UNSUITABLE"
+    assert by_n[12]["conservation_ok"] is True and by_n[20]["conservation_ok"] is True
+    md = render_study_markdown(study)
+    assert "城邦规模（N）适应性边界" in md and "12 国" in md
+
+
+
+
 
 
 

@@ -94,7 +94,7 @@ def compute_polis_metrics(
 
     # 2) 基准产出与军费开支占比（先算不含稳定度反馈的基准产出，用于衡量军费财政负担）
     eff_labor = max(0.0, float(pop.ordinary_population - p.troops))
-    army_upkeep = p.troops * p.upkeep_per_troop_week
+    army_upkeep = p.total_weekly_upkeep(weeks=1.0)
     baseline_output = cobb_douglas(
         p.facility_integrity,
         max(1.0, land.used_land),
@@ -200,8 +200,8 @@ def compute_polis_metrics(
         net_capital_change=round(inv_i - dep_dk, 2),
     )
 
-    # 9) 军事与持续力
-    combat_power = p.troops * p.combat_power_per_troop
+    # 9) 军事与持续力（自动兼容单标量与多兵种分档编成）
+    combat_power = p.total_combat_power()
     free_troops = max(0, p.troops - p.committed_troops)
     fiscal_war_weeks = float("inf") if army_upkeep <= 0 else cash / army_upkeep
     war_sustain = min(grain_weeks, fiscal_war_weeks)

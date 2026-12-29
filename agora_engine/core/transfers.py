@@ -42,8 +42,9 @@ class StandingTransferRule:
     from_id: str
     to_id: str
     fixed_cash_per_week: float = 0.0
-    cash_share_of_available: float = 0.0   # 按发送方当前可用现金的比例上缴（0.0 ~ 0.8）
-    asset_transfers: Dict[str, float] = field(default_factory=dict)  # 每周实物纳贡/拨付 {asset_id: qty}
+    cash_share_of_available: float = 0.0   # 按发送方当前可用现金的比例上缴（0.0 ~ 0.85）
+    asset_transfers: Dict[str, float] = field(default_factory=dict)  # 每周固定实物纳贡/拨付 {asset_id: qty}
+    asset_share_of_available: Dict[str, float] = field(default_factory=dict)  # 分成制实物纳贡 {asset_id: ratio 0~0.85}
     min_sender_cash_reserve: float = 0.0   # 发送方最低留存保命现金（绝不扣穿此底线）
     start_week: int = 1
     end_week: Optional[int] = None         # None 表示长期有效直至主动取消
@@ -65,6 +66,7 @@ class StandingTransferRule:
             "fixed_cash_per_week": self.fixed_cash_per_week,
             "cash_share_of_available": self.cash_share_of_available,
             "asset_transfers": dict(self.asset_transfers),
+            "asset_share_of_available": dict(self.asset_share_of_available),
             "min_sender_cash_reserve": self.min_sender_cash_reserve,
             "start_week": self.start_week,
             "end_week": self.end_week,
@@ -332,11 +334,17 @@ class TransferPaymentBook:
             avail_now = max(0.0, float(self.ws.available_cash_of(f_pid)))
             due_cash = rule.fixed_cash_per_week + avail_now * rule.cash_share_of_available
 
+            due_assets: Dict[str, float] = dict(rule.asset_transfers)
+            for aid, share in rule.asset_share_of_available.items():
+                if share > 0:
+                    avail_a = max(0.0, float(self.ws.available_asset_of(f_pid, aid)))
+                    due_assets[aid] = round(due_assets.get(aid, 0.0) + avail_a * min(0.85, float(share)), 4)
+
             rec = self.execute_transfer(
                 from_id=rule.from_id,
                 to_id=rule.to_id,
                 cash_amount=due_cash,
-                assets=rule.asset_transfers,
+                assets=due_assets,
                 kind=rule.kind,
                 week=week,
                 min_sender_cash_reserve=rule.min_sender_cash_reserve,
