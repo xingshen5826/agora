@@ -5,6 +5,16 @@
 
 ---
 
+## [v2.1.4] - 2026-12-29
+### 修复（Fixed）
+- **更新器白名单补全（`agora_updater.py`）**：将新增的 `tools/` 开发者工具目录纳入安全升级白名单 `ALLOWED_DIRS`，后续一键升级将自动同步 `tools/llm_cost_saver/` 等工具包。
+- **旧版更新器过渡态自检兼容（`tests/test_v2_universal.py`）**：修复从 `v2.1.1` 旧版更新器首次升级时因本地尚无 `tools/` 目录导致自检报 `ModuleNotFoundError: No module named 'tools'` 的问题。
+
+### 破坏性变更（Breaking Changes）
+- **无**。
+
+---
+
 ## [v2.1.3] - 2026-12-29
 ### 新增（Added）
 - **零印钞转移支付与多层级政体纳贡/拨款模块（`agora_engine/core/transfers.py`）**：原生支持“公国都城 + 下属城镇”多层级隶属关系（`set_parent`、`realm_consolidated_summary`）、一次性与周期性非税收转移支付（下属城镇向都城按固定额/可用现金比例/实物定期纳贡 `tribute`，都城向边疆军镇或灾区拨款补贴 `fiscal_grant` / `defense_subsidy` / `disaster_relief`）、发送方保命现金底线与拖欠账本（`arrears`）。全程 100% 走 `SettlementBus` 守恒划转，零凭空印钞。

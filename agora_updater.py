@@ -39,8 +39,8 @@ REPO_SLUG = "xingshen5826/agora"
 PROJECT_ROOT = Path(__file__).resolve().parent
 BACKUP_ROOT = PROJECT_ROOT / ".backup"
 
-# 允许更新的白名单（只更新官方引擎与文档，绝不删除用户自建文件）
-ALLOWED_DIRS = ("agora_engine", "docs", "tests", "presets")
+# 允许更新的白名单（只更新官方引擎、开发者工具与文档，绝不删除用户自建文件）
+ALLOWED_DIRS = ("agora_engine", "docs", "tests", "presets", "tools")
 ALLOWED_ROOT_FILES = {
     "run_llm_12polis.py",
     "setup_api_gui.py",
