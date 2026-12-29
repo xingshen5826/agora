@@ -21,8 +21,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .bus import Effect, ProduceOrConsumeEffect, SettlementBus
-from .schema import AssetCategory, AssetId, AssetSpec, PolisId
+from .bus import Effect, ProduceOrConsumeEffect, SettlementBus, SystemCashEffect
+from .schema import AssetCategory, AssetId, AssetSpec, PolisId, to_gold
 from .world_state import WorldState
 
 
@@ -45,14 +45,19 @@ _ARCHETYPE_TO_CATEGORY: dict[ProductArchetype, AssetCategory] = {
 
 @dataclass(frozen=True)
 class ProductRecipe:
-    """Leontief 固定投入产出配方（inputs 为空表示自然采集/直接制造）。"""
+    """Leontief 固定投入产出配方（原生支持实物 + 现金 + 人力 + 副产物 + 指定用地类型原子结算）。"""
 
-    inputs: dict[str, float] = field(default_factory=dict)  # {input_asset_id: qty_per_batch}
-    output_qty: float = 1.0                                 # 每批次产出数量
-    labor_per_batch: float = 0.0                            # 每批次需占用/消耗的人口劳动基数
-    land_required: float = 0.0                              # 最低耕地/用地要求
-    required_tech: str | None = None                        # 可选前置科技 ID
-    max_batches_per_week: int = 5                           # 单城邦每周最大生产批次数
+    inputs: dict[str, float] = field(default_factory=dict)          # {input_asset_id: qty_per_batch}
+    cash_input: float = 0.0                                         # 每批次现金成本（如募兵/建房同时扣钱+实物）
+    cash_output: float = 0.0                                        # 可选：每批次现金产出
+    output_qty: float = 1.0                                         # 每批次主成品产出数量
+    extra_outputs: dict[str, float] = field(default_factory=dict)   # 可选：每批次副产物 {asset_id: qty}
+    labor_per_batch: float = 0.0                                    # 每批次需占用的非消耗人口基数
+    population_cost: int = 0                                        # 可选：每批次真实消耗人口（如募兵/殖民）
+    land_required: float = 0.0                                      # 最低用地要求
+    land_type: str = "farmland"                                     # 用地类型：farmland/housing_land/military_land/commercial_land/research_land/idle_land/custom_land.<k>
+    required_tech: str | None = None                                # 可选前置科技 ID
+    max_batches_per_week: int = 5                                   # 单城邦每周最大生产批次数
 
 
 @dataclass(frozen=True)
@@ -93,9 +98,14 @@ class ProductDefinition:
         r_raw = data.get("recipe") or {}
         recipe = ProductRecipe(
             inputs={str(k): float(v) for k, v in (r_raw.get("inputs") or {}).items()},
+            cash_input=float(r_raw.get("cash_input", 0.0)),
+            cash_output=float(r_raw.get("cash_output", 0.0)),
             output_qty=float(r_raw.get("output_qty", 1.0)),
+            extra_outputs={str(k): float(v) for k, v in (r_raw.get("extra_outputs") or {}).items()},
             labor_per_batch=float(r_raw.get("labor_per_batch", 0.0)),
+            population_cost=int(r_raw.get("population_cost", 0)),
             land_required=float(r_raw.get("land_required", 0.0)),
+            land_type=str(r_raw.get("land_type", "farmland")),
             required_tech=r_raw.get("required_tech"),
             max_batches_per_week=int(r_raw.get("max_batches_per_week", 5)),
         )
@@ -159,8 +169,8 @@ class ProductCatalog:
             return False, "exclusive_role_restricted"
         if p.recipe.required_tech and p.recipe.required_tech not in prof.params.owned_techs:
             return False, f"missing_tech:{p.recipe.required_tech}"
-        if p.recipe.land_required > 0 and prof.land.farmland < p.recipe.land_required:
-            return False, "insufficient_land"
+        if p.recipe.land_required > 0 and prof.land.land_of(p.recipe.land_type) < p.recipe.land_required:
+            return False, f"insufficient_land:{p.recipe.land_type}"
         return True, "ok"
 
     def compute_convenience_yield(self, asset_id: str, *, weather_code: str) -> float:
@@ -214,7 +224,11 @@ class RecipeBatchResult:
     batches_executed: int
     output_produced: float
     inputs_consumed: dict[str, float]
-    limiting_factor: str  # "max_batches" | "labor" | "input:<asset>" | "restricted:<reason>"
+    limiting_factor: str  # "max_batches" | "labor" | "population" | "cash" | "input:<asset>" | "restricted:<reason>"
+    cash_spent: float = 0.0
+    cash_earned: float = 0.0
+    population_spent: int = 0
+    extra_outputs_produced: dict[str, float] = field(default_factory=dict)
 
 
 def execute_recipe_production(
@@ -226,8 +240,13 @@ def execute_recipe_production(
     asset_id: str,
     desired_batches: int,
     tx_prefix: str = "rcp",
+    strict_batch_count: bool = False,
 ) -> RecipeBatchResult:
-    """按 Leontief 最短板原则执行一次配方生产，经 SettlementBus 原子扣原料并入库成品（100% 物理守恒）。"""
+    """按 Leontief 最短板原则执行一次配方生产，经 SettlementBus 原子扣实物+现金并入库成品（100% 守恒）。
+
+    当 `strict_batch_count=True` 时采用“全有或全无”原子拦截：若现金、实物、人口或劳动力任一项不足
+    `desired_batches`，直接拦截返回 `batches_executed=0` 且零扣减，防止战时补员/建房超支。
+    """
     ok, reason = catalog.can_polis_produce(ws, polis_id, asset_id)
     if not ok or desired_batches <= 0:
         return RecipeBatchResult(polis_id, asset_id, 0, 0.0, {}, f"restricted:{reason}")
@@ -235,29 +254,46 @@ def execute_recipe_production(
     catalog.sync_to_world(ws)
     p = catalog.get(asset_id)
     r = p.recipe
-    prof = ws.profiles[PolisId(polis_id)]
+    pid = PolisId(polis_id)
+    prof = ws.profiles[pid]
 
-    max_b = min(int(desired_batches), r.max_batches_per_week)
+    want = int(desired_batches)
+    max_b = min(want, r.max_batches_per_week)
     limiting = "max_batches"
 
-    # 1) 劳动力约束
+    # 1) 非消耗劳动力基数约束
     if r.labor_per_batch > 0:
         labor_cap = int(prof.population.population // r.labor_per_batch)
         if labor_cap < max_b:
             max_b = labor_cap
             limiting = "labor"
 
-    # 2) Leontief 固定配方投入最短板约束
+    # 2) 真实人口消耗约束（如募兵/殖民）
+    if r.population_cost > 0:
+        pop_cap = int(prof.population.population // r.population_cost)
+        if pop_cap < max_b:
+            max_b = pop_cap
+            limiting = "population"
+
+    # 3) 现金投入约束（防止现金超支，原子拦截）
+    if r.cash_input > 0:
+        avail_cash = float(ws.available_cash_of(pid))
+        cash_cap = int(avail_cash // r.cash_input)
+        if cash_cap < max_b:
+            max_b = cash_cap
+            limiting = "cash"
+
+    # 4) Leontief 固定配方实物投入最短板约束
     for in_asset, per_batch_qty in r.inputs.items():
         if per_batch_qty <= 0:
             continue
-        avail = float(ws.available_asset_of(PolisId(polis_id), in_asset))
+        avail = float(ws.available_asset_of(pid, in_asset))
         cap = int(avail // per_batch_qty)
         if cap < max_b:
             max_b = cap
             limiting = f"input:{in_asset}"
 
-    if max_b <= 0:
+    if max_b <= 0 or (strict_batch_count and max_b < want):
         return RecipeBatchResult(polis_id, asset_id, 0, 0.0, {}, limiting)
 
     effs: list[Effect] = []
@@ -270,22 +306,86 @@ def execute_recipe_production(
         effs.append(
             ProduceOrConsumeEffect(
                 tx_id=f"{tx_prefix}:in:{polis_id}:{asset_id}:{in_asset}",
-                polis_id=PolisId(polis_id),
+                polis_id=pid,
                 asset_id=AssetId(in_asset),
                 delta=-used,
                 reason=f"配方投料 {p.display_name} 消耗 {in_asset}x{used}",
             )
         )
 
+    cash_spent = 0.0
+    if r.cash_input > 0:
+        cash_spent_gold = to_gold(r.cash_input * max_b)
+        if int(cash_spent_gold) > 0:
+            cash_spent = float(int(cash_spent_gold))
+            effs.append(
+                SystemCashEffect(
+                    tx_id=f"{tx_prefix}:cash_in:{polis_id}:{asset_id}",
+                    polis_id=pid,
+                    delta=-int(cash_spent_gold),
+                    reason=f"配方现金成本 {p.display_name} x{max_b} 批",
+                )
+            )
+
+    cash_earned = 0.0
+    if r.cash_output > 0:
+        cash_earned_gold = to_gold(r.cash_output * max_b)
+        if int(cash_earned_gold) > 0:
+            cash_earned = float(int(cash_earned_gold))
+            effs.append(
+                SystemCashEffect(
+                    tx_id=f"{tx_prefix}:cash_out:{polis_id}:{asset_id}",
+                    polis_id=pid,
+                    delta=int(cash_earned_gold),
+                    reason=f"配方现金产出 {p.display_name} x{max_b} 批",
+                )
+            )
+
     out_qty = round(r.output_qty * max_b, 4)
-    effs.append(
-        ProduceOrConsumeEffect(
-            tx_id=f"{tx_prefix}:out:{polis_id}:{asset_id}",
-            polis_id=PolisId(polis_id),
-            asset_id=AssetId(asset_id),
-            delta=out_qty,
-            reason=f"配方产出 {p.display_name} ({p.archetype.value}) x{out_qty}",
+    if out_qty > 0:
+        effs.append(
+            ProduceOrConsumeEffect(
+                tx_id=f"{tx_prefix}:out:{polis_id}:{asset_id}",
+                polis_id=pid,
+                asset_id=AssetId(asset_id),
+                delta=out_qty,
+                reason=f"配方产出 {p.display_name} ({p.archetype.value}) x{out_qty}",
+            )
         )
-    )
+
+    extra_produced: dict[str, float] = {}
+    for ex_asset, ex_per_batch in r.extra_outputs.items():
+        if ex_per_batch <= 0:
+            continue
+        ex_qty = round(ex_per_batch * max_b, 4)
+        extra_produced[ex_asset] = ex_qty
+        effs.append(
+            ProduceOrConsumeEffect(
+                tx_id=f"{tx_prefix}:exout:{polis_id}:{asset_id}:{ex_asset}",
+                polis_id=pid,
+                asset_id=AssetId(ex_asset),
+                delta=ex_qty,
+                reason=f"配方副产物 {p.display_name} -> {ex_asset}x{ex_qty}",
+            )
+        )
+
+    # 单一原子批次提交：任一项违约则整体回滚
     bus.apply_effects(effs)
-    return RecipeBatchResult(polis_id, asset_id, max_b, out_qty, consumed, limiting)
+
+    pop_spent = 0
+    if r.population_cost > 0:
+        pop_spent = r.population_cost * max_b
+        prof.population.population = max(0, prof.population.population - pop_spent)
+
+    return RecipeBatchResult(
+        polis_id=polis_id,
+        asset_id=asset_id,
+        batches_executed=max_b,
+        output_produced=out_qty,
+        inputs_consumed=consumed,
+        limiting_factor=limiting,
+        cash_spent=cash_spent,
+        cash_earned=cash_earned,
+        population_spent=pop_spent,
+        extra_outputs_produced=extra_produced,
+    )

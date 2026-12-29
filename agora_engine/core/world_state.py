@@ -41,18 +41,62 @@ class LandAllocation:
     military_land: float = 10.0
     soil_fertility: float = 1.0
     housing_density_per_land: float = 50.0
+    custom_land: dict[str, float] = field(default_factory=dict)  # 外部游戏可扩展用地（如 port_land / mine_land）
 
     @property
     def used_land(self) -> float:
-        return self.farmland + self.housing_land + self.commercial_land + self.research_land + self.military_land
+        return (
+            self.farmland
+            + self.housing_land
+            + self.commercial_land
+            + self.research_land
+            + self.military_land
+            + sum(max(0.0, float(v)) for v in self.custom_land.values())
+        )
 
     @property
     def idle_land(self) -> float:
         return max(0.0, self.total_land - self.used_land)
 
+    def land_of(self, land_type: str) -> float:
+        """按名称读取任意标准或自定义用地面积（支持 idle_land / custom_land.<key>）。"""
+        key = (land_type or "farmland").strip()
+        if key == "idle_land":
+            return self.idle_land
+        if key in ("farmland", "housing_land", "commercial_land", "research_land", "military_land", "total_land"):
+            return float(getattr(self, key))
+        if key.startswith("custom_land."):
+            return float(self.custom_land.get(key.split(".", 1)[1], 0.0))
+        return float(self.custom_land.get(key, 0.0))
+
     def validate(self) -> None:
         if self.used_land > self.total_land + 1e-6:
             raise ValueError(f"已分配土地 {self.used_land} 超过总土地 {self.total_land}")
+
+
+@dataclass(frozen=True)
+class UnitTypeSpec:
+    """多兵种数据驱动规格（例如弓/盾/骑/砲四档，或任意外部游戏自定义兵种）。"""
+
+    unit_id: str
+    display_name: str
+    upkeep_per_week: float = 0.1
+    combat_power: float = 1.0
+    recruit_cash_cost: float = 0.0
+    recruit_inputs: dict[str, float] = field(default_factory=dict)
+    attrition_mult: float = 1.0
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "UnitTypeSpec":
+        return cls(
+            unit_id=str(data["unit_id"]),
+            display_name=str(data.get("display_name", data["unit_id"])),
+            upkeep_per_week=float(data.get("upkeep_per_week", 0.1)),
+            combat_power=float(data.get("combat_power", 1.0)),
+            recruit_cash_cost=float(data.get("recruit_cash_cost", 0.0)),
+            recruit_inputs={str(k): float(v) for k, v in (data.get("recruit_inputs") or {}).items()},
+            attrition_mult=float(data.get("attrition_mult", 1.0)),
+        )
 
 
 @dataclass
@@ -90,7 +134,7 @@ class DomainParams:
     can_operate_global_exchange: bool = False     # 仅贸易城邦可开设全图集中交易所
     can_provide_financial_services: bool = False  # 仅金融城邦可提供商业金融服务
 
-    # 军事基础参数
+    # 军事基础参数（同时兼容单一标量模式与多兵种分档编成模式）
     troops: int = 0
     troops_in_training: int = 0
     committed_troops: int = 0
@@ -100,6 +144,62 @@ class DomainParams:
     troop_attrition_multiplier: float = 1.0 # 战损/减员系数（越低伤亡越少）
     max_military_tier: int = 5              # 兵种与武器等级上限（1..10）
     upkeep_per_troop_week: float = 0.1
+    # 多兵种扩展（如 archer / shield / cavalry / artillery 四档；为空时 100% 回退单一标量）
+    unit_specs: dict[str, UnitTypeSpec] = field(default_factory=dict)
+    unit_roster: dict[str, int] = field(default_factory=dict)
+    # 按商品细分的易腐损耗覆盖表（未指定的商品回退 spoilage_rate）
+    asset_spoilage_overrides: dict[str, float] = field(default_factory=dict)
+
+    def register_unit_spec(self, spec: UnitTypeSpec) -> None:
+        self.unit_specs[spec.unit_id] = spec
+
+    def set_unit_count(self, unit_id: str, count: int) -> None:
+        cnt = max(0, int(count))
+        if cnt == 0:
+            self.unit_roster.pop(unit_id, None)
+        else:
+            self.unit_roster[unit_id] = cnt
+        self.troops = sum(self.unit_roster.values())
+
+    def adjust_unit_count(self, unit_id: str, delta: int) -> int:
+        cur = int(self.unit_roster.get(unit_id, 0))
+        new_cnt = max(0, cur + int(delta))
+        self.set_unit_count(unit_id, new_cnt)
+        return new_cnt
+
+    def upkeep_breakdown(self, weeks: float = 1.0) -> dict[str, float]:
+        """返回各兵种维护费分账明细；未启用多兵种时返回单一 `default` 分项。"""
+        if not self.unit_roster:
+            return {"default": round(self.troops * self.upkeep_per_troop_week * weeks, 4)}
+        out: dict[str, float] = {}
+        for uid, cnt in self.unit_roster.items():
+            if cnt <= 0:
+                continue
+            spec = self.unit_specs.get(uid)
+            rate = spec.upkeep_per_week if spec is not None else self.upkeep_per_troop_week
+            out[uid] = round(cnt * rate * weeks, 4)
+        return out
+
+    def total_weekly_upkeep(self, weeks: float = 1.0) -> float:
+        """统一周维持费计算：多兵种编成自动按分档加总，单兵种自动回退 troops * upkeep_per_troop_week。"""
+        return round(sum(self.upkeep_breakdown(weeks=weeks).values()), 4)
+
+    def total_combat_power(self) -> float:
+        """统一总战力计算：多兵种编成自动按各兵种 combat_power 加总，单兵种回退标量。"""
+        if not self.unit_roster:
+            return round(self.troops * self.combat_power_per_troop, 4)
+        total = 0.0
+        for uid, cnt in self.unit_roster.items():
+            if cnt <= 0:
+                continue
+            spec = self.unit_specs.get(uid)
+            pwr = spec.combat_power if spec is not None else self.combat_power_per_troop
+            total += cnt * pwr
+        return round(total, 4)
+
+    def spoilage_rate_for(self, asset_id: str) -> float:
+        """按商品 ID 返回对应损耗率（优先使用分商品覆盖表，未配置则回退全局 spoilage_rate）。"""
+        return float(self.asset_spoilage_overrides.get(str(asset_id), self.spoilage_rate))
 
 
 @dataclass

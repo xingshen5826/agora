@@ -169,6 +169,7 @@ class UpkeepReport:
     paid_gold: Gold
     shortfall_gold: Gold
     settlement: SettlementResult
+    breakdown: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -459,7 +460,8 @@ class MilitaryService:
             raise ValueError("维持费周数不能为负")
         pid = PolisId(str(polis_id))
         p = self.state.profiles[pid].params
-        due = to_gold(p.troops * p.upkeep_per_troop_week * weeks)
+        breakdown = p.upkeep_breakdown(weeks=weeks)
+        due = to_gold(sum(breakdown.values()))
         avail_cash = int(self.state.cash_of(pid))
         paid = to_gold(min(int(due), max(0, avail_cash)))
         shortfall = to_gold(max(0, int(due) - int(paid)))
@@ -471,7 +473,7 @@ class MilitaryService:
                     tx_id=tx_id or self._next_tx(f"upkeep:{pid}"),
                     polis_id=pid,
                     delta=-int(paid),
-                    reason=f"军队维持费（{p.troops} 兵 × {weeks:g} 周）",
+                    reason=f"军队维持费（{p.troops} 兵，分档 {len(breakdown)} 类 × {weeks:g} 周）",
                 )
             )
         res = self.bus.apply_effects(effects)
@@ -482,6 +484,7 @@ class MilitaryService:
             paid_gold=paid,
             shortfall_gold=shortfall,
             settlement=res,
+            breakdown=breakdown,
         )
 
     # ------------------------------------------------------------------
@@ -1204,12 +1207,12 @@ class MilitaryService:
         )
         defender_asset_loss = round(asset_base * d_fac_dmg, 2)
 
-        # 双方战费结算（通过 SettlementBus SystemCashEffect，不超过现有现金）
+        # 双方战费结算（通过 SettlementBus SystemCashEffect，自动兼容单标量与多兵种分档维持费）
         a_war_cost_raw = to_gold(
-            a_prof.params.troops * a_prof.params.upkeep_per_troop_week * duration_weeks * self.config.war_cost_multiplier * intensity
+            a_prof.params.total_weekly_upkeep(weeks=duration_weeks) * self.config.war_cost_multiplier * intensity
         )
         d_war_cost_raw = to_gold(
-            d_prof.params.troops * d_prof.params.upkeep_per_troop_week * duration_weeks * self.config.war_cost_multiplier * intensity
+            d_prof.params.total_weekly_upkeep(weeks=duration_weeks) * self.config.war_cost_multiplier * intensity
         )
         a_war_cost = to_gold(min(int(a_war_cost_raw), max(0, int(self.state.cash_of(aid)))))
         d_war_cost = to_gold(min(int(d_war_cost_raw), max(0, int(self.state.cash_of(did)))))

@@ -5,6 +5,17 @@
 
 ---
 
+## [v2.1.2] - 2026-12-29
+### 新增与优化（Added & Improved）
+- **配方原生支持实物 + 现金 + 人口 + 副产物 + 指定用地原子结算（`agora_engine/core/catalog.py`）**：`ProductRecipe` 新增 `cash_input`、`cash_output`、`extra_outputs`、`population_cost`、`land_type`；`execute_recipe_production` 新增 `strict_batch_count=True` 全有或全无原子拦截模式，募兵/建房超支直接在内核单批次拦截，零扣款、零脏数据。
+- **多兵种分档编成与维护/战力原生核算（`agora_engine/core/world_state.py`、`agora_engine/domains/military.py`）**：新增 `UnitTypeSpec`、`DomainParams.unit_specs` 与 `unit_roster`，原生支持任意自定义多兵种（如弓/盾/骑/砲四档）分档周维护费、战费、分账明细（`UpkeepReport.breakdown`）与总战力核算；未配置多兵种时 100% 向后兼容原有单一标量 `upkeep_per_troop_week`。
+- **同类单一标量扩展（`LandAllocation.custom_land` & `DomainParams.asset_spoilage_overrides`）**：支持外部游戏扩展自定义用地类型（如 `port_land`、`mine_land`）及按商品独立的易腐损耗率覆盖。
+
+### 破坏性变更（Breaking Changes）
+- **无**（100% 向后兼容 `v2.1.1` / `v2.1.0` / `v2.0.0`）。
+
+---
+
 ## [v2.1.1] - 2026-12-28
 ### 新增（Added）
 - **零费用参数敏感性扫描与安全边界探测器（`agora_engine/core/sensitivity.py`）**：支持 OAT 单因素扰动弹性矩阵、龙卷风排行榜、通配符批量缩放（如 `initial_polises.*.tax_rate`）及安全运行区间探测，一键输出 JSON 与 Markdown 体检报告。

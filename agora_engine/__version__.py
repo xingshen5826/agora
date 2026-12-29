@@ -1,4 +1,4 @@
 """Agora Engine 单点版本号定义。"""
 
-__version__ = "2.1.1"
+__version__ = "2.1.2"
 __repo__ = "xingshen5826/agora"

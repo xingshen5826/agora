@@ -695,6 +695,102 @@ def test_dev_tool_llm_cost_saver_end_to_end():
     assert 0.0 < diag["estimated_new_cost_cny"] < 10.0
 
 
+def test_v2_recipe_cash_atomic_and_multi_unit_upkeep():
+    from agora_engine.core.bus import ProduceOrConsumeEffect, SettlementBus
+    from agora_engine.core.catalog import (
+        ProductArchetype,
+        ProductCatalog,
+        ProductDefinition,
+        ProductRecipe,
+        execute_recipe_production,
+    )
+    from agora_engine.core.config import WorldConfig, build_world_from_config
+    from agora_engine.core.schema import AssetId, PolisId
+    from agora_engine.core.world_state import UnitTypeSpec
+    from agora_engine.domains.military import MilitaryService
+
+    cfg = WorldConfig.load_json(Path("presets/world_12_balanced_v2.json"))
+    ws = build_world_from_config(cfg)
+    bus = SettlementBus(ws)
+
+    # 1) 配方原生支持“实物 + 现金 + 人口 + 指定用地(military_land)”原子扣减
+    cat = ProductCatalog([
+        ProductDefinition(
+            asset_id="cavalry_kit",
+            display_name="重骑兵成军包",
+            archetype=ProductArchetype.INDUSTRIAL,
+            tier=3,
+            base_price=120.0,
+            recipe=ProductRecipe(
+                inputs={"grain": 10.0},
+                cash_input=300.0,
+                output_qty=1.0,
+                population_cost=5,
+                land_required=10.0,
+                land_type="military_land",
+                max_batches_per_week=10,
+            ),
+        )
+    ])
+    cat.sync_to_world(ws)
+    pid = PolisId("mil_iron")
+    bus.apply_effects([ProduceOrConsumeEffect(tx_id="seed_g", polis_id=pid, asset_id=AssetId("grain"), delta=200.0, reason="seed")])
+
+    cash_0 = int(ws.available_cash_of(pid))
+    grain_0 = float(ws.available_asset_of(pid, "grain"))
+    pop_0 = ws.profiles[pid].population.population
+
+    # 正常执行 2 批：扣 20 粮 + 600 金 + 10 人口，产出 2 套重骑兵包
+    res_ok = execute_recipe_production(ws, bus, cat, polis_id="mil_iron", asset_id="cavalry_kit", desired_batches=2, tx_prefix="cav1")
+    assert res_ok.batches_executed == 2 and res_ok.cash_spent == 600.0 and res_ok.population_spent == 10
+    assert int(ws.available_cash_of(pid)) == cash_0 - 600
+    assert float(ws.available_asset_of(pid, "grain")) == grain_0 - 20.0
+    assert ws.profiles[pid].population.population == pop_0 - 10
+
+    # 复现战时补员超支拦截（strict_batch_count=True）：请求 10 批需要 3000 金，现金不足直接全笔拦截、零扣减
+    cash_before_ov = int(ws.available_cash_of(pid))
+    grain_before_ov = float(ws.available_asset_of(pid, "grain"))
+    res_block = execute_recipe_production(
+        ws, bus, cat, polis_id="mil_iron", asset_id="cavalry_kit", desired_batches=10, tx_prefix="cav_ov", strict_batch_count=True
+    )
+    assert res_block.batches_executed == 0 and res_block.limiting_factor == "cash"
+    assert int(ws.available_cash_of(pid)) == cash_before_ov
+    assert float(ws.available_asset_of(pid, "grain")) == grain_before_ov
+
+    # 2) 多兵种四档（弓/盾/骑/砲）原生维护费分账与战力核算
+    params = ws.profiles[pid].params
+    for spec in (
+        UnitTypeSpec("archer", "弓手", upkeep_per_week=0.2, combat_power=1.2),
+        UnitTypeSpec("shield", "盾兵", upkeep_per_week=0.3, combat_power=1.4),
+        UnitTypeSpec("cavalry", "骑兵", upkeep_per_week=0.8, combat_power=2.6),
+        UnitTypeSpec("artillery", "砲兵", upkeep_per_week=1.5, combat_power=4.0),
+    ):
+        params.register_unit_spec(spec)
+    params.set_unit_count("archer", 100)     # 20
+    params.set_unit_count("shield", 100)     # 30
+    params.set_unit_count("cavalry", 50)     # 40
+    params.set_unit_count("artillery", 20)   # 30 -> 合计 120 金/周
+    assert params.troops == 270
+    assert params.total_weekly_upkeep() == 120.0
+    assert params.total_combat_power() == 100 * 1.2 + 100 * 1.4 + 50 * 2.6 + 20 * 4.0
+
+    mil_svc = MilitaryService(ws, bus)
+    rep = mil_svc.pay_weekly_upkeep("mil_iron", weeks=1.0)
+    assert int(rep.due_gold) == 120 and int(rep.paid_gold) == 120
+    assert rep.breakdown == {"archer": 20.0, "shield": 30.0, "cavalry": 40.0, "artillery": 30.0}
+
+    # 3) 扩展用地 custom_land 与分商品损耗覆盖
+    ws.profiles[pid].land.custom_land["port_land"] = 12.0
+    assert ws.profiles[pid].land.land_of("port_land") == 12.0
+    params.asset_spoilage_overrides["fresh_meat"] = 0.08
+    assert params.spoilage_rate_for("fresh_meat") == 0.08
+    assert params.spoilage_rate_for("grain") == params.spoilage_rate
+
+    ok, msg = ws.verify_all_conservation()
+    assert ok, msg
+
+
+
 
 
 
