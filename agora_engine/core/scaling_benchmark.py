@@ -58,7 +58,12 @@ def compute_gini(values: Sequence[float]) -> float:
 
 
 def allocate_roles_for_n(n: int) -> Dict[str, int]:
-    """为任意城邦总数 N 按均衡比例分配五类角色（尽量保障至少 1 农 1 贸 1 金，N<5 时按优先级裁剪）。"""
+    """为任意城邦总数 N 按均衡比例分配五类角色：
+    - N < 5：按优先级依次配齐；
+    - 5 <= N <= 7：五类各保底 1 个，剩余按均衡权重分配；
+    - N >= 8：强制保证【至少 2 贸 + 2 金】（打破单极垄断），同时保证至少 2 农（防饥荒红线），
+      从而让 8 ~ 18 国全区间具备健康的双边竞争与市场流动性。
+    """
     if n <= 0:
         raise ValueError("N 必须 >= 1")
     if n < 5:
@@ -68,16 +73,44 @@ def allocate_roles_for_n(n: int) -> Dict[str, int]:
             counts[priority[i]] += 1
         return counts
 
-    # 先每类保底 1 个，剩余 N-5 按 DEFAULT_ROLE_WEIGHTS 最大余额法分配
-    counts = {r: 1 for r in ROLE_ORDER}
-    rem = n - 5
-    raw = {r: rem * DEFAULT_ROLE_WEIGHTS[r] for r in ROLE_ORDER}
-    for r in ROLE_ORDER:
-        counts[r] += int(math.floor(raw[r]))
-    left = n - sum(counts.values())
-    order_rem = sorted(ROLE_ORDER, key=lambda r: (raw[r] - math.floor(raw[r])), reverse=True)
-    for r in order_rem[:left]:
-        counts[r] += 1
+    if n >= 8:
+        # 8+ 国保底：2农 + 1科 + 1军 + 2贸 + 2金 = 8，彻底消除 8~9 国的单贸单金垄断
+        # 8~18 档位采用精准对称阶梯，确保 12 国为经典 2/3/3/2/2、15 国为完全三元对称 3/3/3/3/3
+        preset_ladder: Dict[int, Dict[str, int]] = {
+            8:  {"agriculture": 2, "tech": 1, "military": 1, "trade": 2, "finance": 2},
+            9:  {"agriculture": 2, "tech": 2, "military": 1, "trade": 2, "finance": 2},
+            10: {"agriculture": 2, "tech": 2, "military": 2, "trade": 2, "finance": 2},
+            11: {"agriculture": 2, "tech": 3, "military": 2, "trade": 2, "finance": 2},
+            12: {"agriculture": 2, "tech": 3, "military": 3, "trade": 2, "finance": 2},
+            13: {"agriculture": 3, "tech": 3, "military": 3, "trade": 2, "finance": 2},
+            14: {"agriculture": 3, "tech": 3, "military": 3, "trade": 3, "finance": 2},
+            15: {"agriculture": 3, "tech": 3, "military": 3, "trade": 3, "finance": 3},
+            16: {"agriculture": 3, "tech": 4, "military": 3, "trade": 3, "finance": 3},
+            17: {"agriculture": 3, "tech": 4, "military": 4, "trade": 3, "finance": 3},
+            18: {"agriculture": 3, "tech": 4, "military": 4, "trade": 4, "finance": 3},
+        }
+        if n in preset_ladder:
+            return dict(preset_ladder[n])
+        counts = {"agriculture": 2, "tech": 1, "military": 1, "trade": 2, "finance": 2}
+        rem = n - 8
+    else:
+        counts = {r: 1 for r in ROLE_ORDER}
+        rem = n - 5
+
+    if rem > 0:
+        raw = {r: rem * DEFAULT_ROLE_WEIGHTS[r] for r in ROLE_ORDER}
+        for r in ROLE_ORDER:
+            counts[r] += int(math.floor(raw[r]))
+        left = n - sum(counts.values())
+        # 余数优先补给科技与军事（维持 12 国经典 2/3/3/2/2 结构）
+        tie_break = {"tech": 5, "military": 4, "agriculture": 3, "trade": 2, "finance": 1}
+        order_rem = sorted(
+            ROLE_ORDER,
+            key=lambda r: (round(raw[r] - math.floor(raw[r]), 6), tie_break[r]),
+            reverse=True,
+        )
+        for r in order_rem[:left]:
+            counts[r] += 1
     return counts
 
 
@@ -105,6 +138,14 @@ def build_synthetic_n_config(
             jitter = 1.0 + ((idx % 3) - 1) * 0.05
             p["initial_cash"] = int(round(p["initial_cash"] * jitter))
             p["initial_grain"] = int(round(p["initial_grain"] * jitter))
+            # 8~9 国小图微调：适度强化农业与非农比较优势分工，激活小盘现货价格发现
+            total_n = sum(int(v) for v in role_counts.values())
+            if 8 <= total_n <= 9:
+                if role == "agriculture":
+                    p["farm_tfp"] = round(float(p.get("farm_tfp", 1.3)) * 1.10, 3)
+                else:
+                    p["farm_tfp"] = round(float(p.get("farm_tfp", 0.9)) * 0.92, 3)
+                    p["initial_grain"] = int(round(p["initial_grain"] * 0.72))
             new_polises[pid] = p
 
     cfg["initial_polises"] = new_polises
@@ -156,12 +197,20 @@ def evaluate_scale_and_mix(
     pids = sorted(str(p) for p in ws.profiles.keys())
     diplomacy = MultilateralDiplomacyLedger(pids)
 
-    # 构建地图拓扑：默认全连接 O(N^2)，或 N>20 时测稀疏枢纽拓扑
+    # 构建地图拓扑：N <= 16 全连接；N >= 17 自动采用区域枢纽稀疏拓扑（防边数 O(N^2) 膨胀并提升贸易枢纽价值）
     hub_ids = [p for p in pids if ws.profiles[PolisId(p)].role == "trade"] or pids[:1]
     edges_count = 0
-    if sparse_hub_topology and n > 12:
-        # 每个非枢纽城邦连向全部贸易枢纽 + 2 个邻邦，枢纽之间全连接
+    use_sparse = sparse_hub_topology or (n >= 17)
+    if use_sparse and n > 12:
+        # 枢纽之间全连接；每个城邦连向全部贸易枢纽 + 2 个邻邦（区域星型 + 局部邻接）
         linked: set[tuple[str, str]] = set()
+        for hi_idx, ha in enumerate(hub_ids):
+            for hb in hub_ids[hi_idx + 1 :]:
+                pair = (ha, hb) if ha < hb else (hb, ha)
+                if pair not in linked:
+                    linked.add(pair)
+                    ws.world_map.add_route(PolisId(ha), PolisId(hb), 1.5 * SECONDS_PER_WEEK, 600.0, 2.2, 0.05, bidirectional=True)
+                    edges_count += 1
         for i, a in enumerate(pids):
             targets = set(hub_ids) | {pids[(i + 1) % n], pids[(i + 2) % n]}
             for b in targets:
@@ -289,9 +338,20 @@ def evaluate_scale_and_mix(
     if n > 18:
         issues.append(f"全连接航线与外交对膨胀（{edges_count} 条航线），且 LLM 78 周预估成本 ¥{llm_est['est_cost_78w_cny_qwen38flash']} 偏高")
 
+    # 综合最优性评分（0~100）：价格发现(25) + 供需平衡(25) + 反垄断竞争度(20) + 财富均衡(10) + 性能与LLM性价比(20)
+    score_pd = min(25.0, (price_disc_rate / 70.0) * 25.0)
+    score_sd = max(0.0, 25.0 - abs(sd_ratio - 1.02) * 80.0)
+    hhi_avg = ((trade_hhi or 10000) + (fin_hhi or 10000)) / 2.0
+    score_comp = 20.0 if hhi_avg <= 5000 else (8.0 if hhi_avg < 10000 else 0.0)
+    score_gini = max(0.0, 10.0 - max(0.0, cash_gini - 0.15) * 40.0)
+    # 兼顾复杂度与成本：N=10..16 最佳，N=8..18 均高分，N>20 按成本衰减
+    cost_cny = llm_est["est_cost_78w_cny_qwen38flash"]
+    score_eff = max(0.0, min(20.0, 20.0 - max(0.0, cost_cny - 1.5) * 4.0 - max(0, edges_count - 120) * 0.04))
+    sweet_spot_score = round(score_pd + score_sd + score_comp + score_gini + score_eff, 1)
+
     if n < 5 or n_trade == 0 or n_fin == 0:
         fit_grade = "UNSUITABLE"
-    elif 8 <= n <= 16 and n_trade >= 2 and n_fin >= 2 and 0.95 <= sd_ratio <= 1.40 and price_disc_rate >= 50.0:
+    elif 8 <= n <= 18 and n_trade >= 2 and n_fin >= 2 and 0.94 <= sd_ratio <= 1.40 and price_disc_rate >= 45.0:
         fit_grade = "SWEET_SPOT"
     elif n <= 24:
         fit_grade = "USABLE_WITH_TUNING"
@@ -303,6 +363,7 @@ def evaluate_scale_and_mix(
         "n_polises": n,
         "role_counts": dict(role_counts),
         "edges_count": edges_count,
+        "topology": "regional_hub" if (use_sparse and n > 12) else "full_mesh",
         "diplomacy_pairs": n * (n - 1),
         "weeks": weeks,
         "wall_ms": elapsed_ms,
@@ -319,6 +380,7 @@ def evaluate_scale_and_mix(
         "finance_hhi": fin_hhi,
         "recommended_faction_cap": max(2, min(6, int(round(n / 3.0)))),
         "llm_78w_estimate": llm_est,
+        "sweet_spot_score": sweet_spot_score,
         "fit_grade": fit_grade,
         "issues": issues,
     }

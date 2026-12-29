@@ -969,12 +969,15 @@ def test_v2_scaling_benchmark_and_role_mix_study():
         run_full_scaling_and_mix_study,
     )
 
-    assert sum(allocate_roles_for_n(12).values()) == 12
-    assert sum(allocate_roles_for_n(20).values()) == 20
-    study = run_full_scaling_and_mix_study(weeks=12, n_grid=(3, 12, 20))
+    assert sum(allocate_roles_for_n(8).values()) == 8
+    assert allocate_roles_for_n(8)["trade"] >= 2 and allocate_roles_for_n(8)["finance"] >= 2
+    assert allocate_roles_for_n(12) == {"agriculture": 2, "tech": 3, "military": 3, "trade": 2, "finance": 2}
+    assert allocate_roles_for_n(15) == {"agriculture": 3, "tech": 3, "military": 3, "trade": 3, "finance": 3}
+    study = run_full_scaling_and_mix_study(weeks=12, n_grid=(3, 8, 12, 18))
     by_n = {r["n_polises"]: r for r in study["scale_sweep"]}
     assert by_n[3]["fit_grade"] == "UNSUITABLE"
-    assert by_n[12]["conservation_ok"] is True and by_n[20]["conservation_ok"] is True
+    assert by_n[8]["conservation_ok"] is True and by_n[12]["conservation_ok"] is True
+    assert by_n[18]["topology"] == "regional_hub" and by_n[18]["conservation_ok"] is True
     md = render_study_markdown(study)
     assert "城邦规模（N）适应性边界" in md and "12 国" in md
 
